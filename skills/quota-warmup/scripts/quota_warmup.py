@@ -1,0 +1,1724 @@
+#!/usr/bin/env python3
+"""
+quota_warmup.py — Multi-platform AI 5-hour quota pre-warming engine.
+
+Triggers a minimal-token request on a user-configured schedule before work starts
+so that rolling/fixed 5-hour usage windows begin ticking early and refresh right
+after the user's first work block.
+
+Zero third-party dependencies (Python 3.9+ stdlib only).
+Supported providers: agy-gemini, agy-3p, claude, codex, custom.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import plistlib
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+APP_NAME = "quota-warmup"
+LAUNCHD_LABEL = "dev.quota-warmup.agent"
+DEFAULT_STATE_DIR = Path.home() / ".quota-warmup"
+DEFAULT_CONFIG_PATH = DEFAULT_STATE_DIR / "config.json"
+DEFAULT_LOG_DIR = DEFAULT_STATE_DIR / "logs"
+DEFAULT_HISTORY_PATH = DEFAULT_LOG_DIR / "history.jsonl"
+DEFAULT_SANDBOX_DIR = DEFAULT_STATE_DIR / "sandbox"
+DEFAULT_PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+DEFAULT_ANTIGRAVITY_SIDECAR_PATH = (
+    Path.home() / ".gemini" / "config" / "sidecars" / "quota-warmup" / "sidecar.json"
+)
+
+DAY_NAME_TO_NUM = {
+    "sun": 0,
+    "sunday": 0,
+    "mon": 1,
+    "monday": 1,
+    "tue": 2,
+    "tues": 2,
+    "tuesday": 2,
+    "wed": 3,
+    "wednesday": 3,
+    "thu": 4,
+    "thur": 4,
+    "thurs": 4,
+    "thursday": 4,
+    "fri": 5,
+    "friday": 5,
+    "sat": 6,
+    "saturday": 6,
+}
+NUM_TO_DAY_SHORT = {
+    0: "Sun",
+    1: "Mon",
+    2: "Tue",
+    3: "Wed",
+    4: "Thu",
+    5: "Fri",
+    6: "Sat",
+}
+NUM_TO_PMSET_LETTER = {
+    0: "U",
+    1: "M",
+    2: "T",
+    3: "W",
+    4: "R",
+    5: "F",
+    6: "S",
+}
+PMSET_ORDER = [1, 2, 3, 4, 5, 6, 0]  # M T W R F S U
+
+ALL_SUPPORTED_PROVIDERS = ("agy-gemini", "agy-3p", "claude", "codex", "custom")
+
+
+# ---------------------------------------------------------------------------
+# Time & Schedule Planning Utilities
+# ---------------------------------------------------------------------------
+
+
+def parse_hhmm(value: str) -> Tuple[int, int]:
+    """Parse 'HH:MM' (24-hour) into (hour, minute)."""
+    text = value.strip()
+    parts = text.split(":")
+    if len(parts) != 2:
+        raise ValueError(f"时间格式无效 '{value}'，请使用 24 小时制 HH:MM（例如 11:00 或 07:02）")
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1])
+    except ValueError as exc:
+        raise ValueError(f"时间格式无效 '{value}'，小时和分钟必须是整数") from exc
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"时间超出范围 '{value}'，小时应为 00-23，分钟应为 00-59")
+    return hour, minute
+
+
+def format_hhmm(total_minutes: int) -> str:
+    """Format minute-of-day (modulo 1440) as 'HH:MM'."""
+    m = total_minutes % 1440
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
+def parse_days(spec: str) -> List[int]:
+    """
+    Parse day specification into sorted unique weekday ints (0=Sun .. 6=Sat).
+
+    Supports: daily / all / *, weekdays, weekends, or comma-separated names/ints.
+    """
+    raw = spec.strip().lower()
+    if raw in ("daily", "all", "*", "everyday"):
+        return [0, 1, 2, 3, 4, 5, 6]
+    if raw in ("weekdays", "workdays", "mon-fri"):
+        return [1, 2, 3, 4, 5]
+    if raw in ("weekends", "sat-sun"):
+        return [0, 6]
+
+    result = set()
+    for token in raw.split(","):
+        tok = token.strip()
+        if not tok:
+            continue
+        if tok.isdigit():
+            num = int(tok)
+            if num == 7:
+                num = 0
+            if not (0 <= num <= 6):
+                raise ValueError(f"星期编号无效 '{tok}'，应为 0(周日)-6(周六)")
+            result.add(num)
+        elif tok in DAY_NAME_TO_NUM:
+            result.add(DAY_NAME_TO_NUM[tok])
+        else:
+            raise ValueError(
+                f"无法识别的星期名称 '{tok}'，支持 daily/weekdays/weekends 或 mon,tue,wed,thu,fri,sat,sun"
+            )
+    if not result:
+        raise ValueError("至少需要指定一个星期")
+    return sorted(result)
+
+
+def shift_days(days: Sequence[int], day_shift: int) -> List[int]:
+    """Shift weekday indices by day_shift (e.g., -1 for previous evening)."""
+    if len(set(days)) == 7:
+        return [0, 1, 2, 3, 4, 5, 6]
+    return sorted({(d + day_shift) % 7 for d in days})
+
+
+def days_to_cron_field(days: Sequence[int]) -> str:
+    """Convert weekday list to a compact cron day-of-week field."""
+    uniq = sorted(set(days))
+    if uniq == [0, 1, 2, 3, 4, 5, 6]:
+        return "*"
+    if uniq == [1, 2, 3, 4, 5]:
+        return "1-5"
+    return ",".join(str(d) for d in uniq)
+
+
+def days_to_pmset_string(days: Sequence[int]) -> str:
+    """Convert weekday list to macOS pmset repeat weekday string (e.g. 'MTWRFSU')."""
+    uniq = set(days)
+    return "".join(NUM_TO_PMSET_LETTER[d] for d in PMSET_ORDER if d in uniq)
+
+
+def days_to_human(days: Sequence[int]) -> str:
+    uniq = sorted(set(days))
+    if uniq == [0, 1, 2, 3, 4, 5, 6]:
+        return "每天 (Daily)"
+    if uniq == [1, 2, 3, 4, 5]:
+        return "工作日 (Mon-Fri)"
+    if uniq == [0, 6]:
+        return "周末 (Sat-Sun)"
+    return ", ".join(NUM_TO_DAY_SHORT[d] for d in uniq)
+
+
+def detect_iana_timezone() -> str:
+    """Best-effort detection of host IANA timezone name (e.g. 'Asia/Shanghai')."""
+    tz_env = os.environ.get("TZ", "").strip()
+    if tz_env and "/" in tz_env and not tz_env.startswith(":"):
+        return tz_env
+
+    localtime_path = Path("/etc/localtime")
+    if localtime_path.exists():
+        try:
+            resolved = os.path.realpath(str(localtime_path))
+            marker = "zoneinfo/"
+            if marker in resolved:
+                return resolved.split(marker, 1)[1]
+        except OSError:
+            pass
+
+    etc_tz = Path("/etc/timezone")
+    if etc_tz.exists():
+        try:
+            val = etc_tz.read_text(encoding="utf-8").strip()
+            if val:
+                return val
+        except OSError:
+            pass
+
+    return "UTC"
+
+
+def parse_iso_utc(ts: str) -> Optional[datetime]:
+    """Parse ISO-8601 timestamp (including trailing 'Z') on Python 3.9+."""
+    if not ts:
+        return None
+    normalized = ts.strip()
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(normalized)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def format_local_dt(dt_utc: datetime) -> str:
+    """Render a UTC datetime in local machine timezone."""
+    return dt_utc.astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+@dataclass
+class SchedulePlan:
+    work_start: Optional[str]
+    refresh_target: str
+    trigger_time: str
+    trigger_days: List[int]
+    trigger_day_shift: int
+    wake_time: str
+    wake_days: List[int]
+    wake_day_shift: int
+    window_hours: float
+    buffer_minutes: int
+    safety_offset_minutes: int
+    wake_lead_minutes: int
+    usable_round1_minutes: Optional[int]
+    warnings: List[str] = field(default_factory=list)
+
+
+def compute_schedule(
+    *,
+    work_start: Optional[str] = None,
+    buffer_minutes: Optional[int] = None,
+    refresh_at: Optional[str] = None,
+    trigger_at: Optional[str] = None,
+    window_hours: float = 5.0,
+    safety_offset_minutes: int = 2,
+    wake_lead_minutes: int = 2,
+    days_spec: str = "daily",
+) -> SchedulePlan:
+    """
+    Compute exact pre-warm trigger time and macOS wake time from user's routine.
+
+    Priority:
+      1) Explicit `trigger_at` (validates against `work_start` if also given)
+      2) `work_start` + `refresh_at`
+      3) `work_start` + `buffer_minutes` (default 60 min)
+    """
+    if window_hours <= 0 or window_hours > 24:
+        raise ValueError("window_hours 必须在 (0, 24] 之间")
+    if safety_offset_minutes < 0 or safety_offset_minutes > 30:
+        raise ValueError("safety_offset_minutes 应在 0 到 30 分钟之间")
+    if wake_lead_minutes < 0 or wake_lead_minutes > 30:
+        raise ValueError("wake_lead_minutes 应在 0 到 30 分钟之间")
+
+    window_minutes = int(round(window_hours * 60))
+    base_days = parse_days(days_spec)
+    warnings: List[str] = []
+
+    if trigger_at:
+        th, tm = parse_hhmm(trigger_at)
+        trig_raw = th * 60 + tm
+        trig_day_shift = 0
+        expected_refresh_raw = trig_raw + window_minutes
+        refresh_str = format_hhmm(expected_refresh_raw)
+        usable_round1: Optional[int] = None
+        computed_buffer = 0
+
+        if work_start:
+            wh, wm = parse_hhmm(work_start)
+            work_raw = wh * 60 + wm
+            # Distance from trigger to work_start forward in time (0..1439)
+            elapsed_before_work = (work_raw - trig_raw) % 1440
+            if elapsed_before_work >= window_minutes:
+                warnings.append(
+                    f"注意：在 {trigger_at} 激活时，{window_hours:g} 小时窗口会在 {refresh_str} 到期，"
+                    f"而你 {work_start} 才开始干活——第一轮额度会直接空转过期！"
+                    f"建议把激活时间往后调到 {format_hhmm(work_raw + 60 - window_minutes + safety_offset_minutes)} 左右。"
+                )
+                usable_round1 = 0
+            else:
+                usable_round1 = window_minutes - elapsed_before_work
+                computed_buffer = usable_round1
+                if usable_round1 < 20:
+                    warnings.append(
+                        f"首轮可用缓冲仅有 {usable_round1} 分钟（{work_start} ~ {refresh_str}），"
+                        "如果不小心晚起几分钟就容易错过第一轮额度。"
+                    )
+        else:
+            computed_buffer = 60
+
+        wake_raw = trig_raw - wake_lead_minutes
+        wake_extra_shift, wake_mod = divmod(wake_raw, 1440)
+        total_wake_shift = trig_day_shift + wake_extra_shift
+        return SchedulePlan(
+            work_start=work_start,
+            refresh_target=refresh_str,
+            trigger_time=format_hhmm(trig_raw),
+            trigger_days=shift_days(base_days, trig_day_shift),
+            trigger_day_shift=trig_day_shift,
+            wake_time=format_hhmm(wake_mod),
+            wake_days=shift_days(base_days, total_wake_shift),
+            wake_day_shift=total_wake_shift,
+            window_hours=window_hours,
+            buffer_minutes=computed_buffer,
+            safety_offset_minutes=0,
+            wake_lead_minutes=wake_lead_minutes,
+            usable_round1_minutes=usable_round1,
+            warnings=warnings,
+        )
+
+    if not work_start:
+        raise ValueError("必须提供 --work-start 或 --trigger-at")
+
+    wh, wm = parse_hhmm(work_start)
+    work_raw = wh * 60 + wm
+
+    if refresh_at:
+        rh, rm = parse_hhmm(refresh_at)
+        refresh_raw = rh * 60 + rm
+        delta = (refresh_raw - work_raw) % 1440
+        if delta == 0:
+            raise ValueError(
+                f"期望刷新时间 {refresh_at} 与开工时间 {work_start} 相同，第一轮可用时长为 0，请至少预留 15~60 分钟缓冲。"
+            )
+        if delta >= window_minutes:
+            raise ValueError(
+                f"从开工时间 {work_start} 到刷新时间 {refresh_at} 间隔 {delta} 分钟，"
+                f"已大于等于窗口长度 {window_minutes} 分钟，无需提前预热。"
+            )
+        effective_buffer = delta
+    else:
+        effective_buffer = 60 if buffer_minutes is None else buffer_minutes
+        if effective_buffer <= 0:
+            raise ValueError("buffer_minutes 必须大于 0（否则第一轮额度在起床前就过期了）")
+        if effective_buffer >= window_minutes:
+            raise ValueError(
+                f"buffer_minutes ({effective_buffer}m) 必须小于窗口总时长 ({window_minutes}m)"
+            )
+
+    if effective_buffer < 20:
+        warnings.append(
+            f"首轮缓冲只有 {effective_buffer} 分钟，建议至少设 45~90 分钟以免稍晚开工错过第一轮额度。"
+        )
+
+    # trigger = work_start + buffer - window + safety_offset
+    trig_unwrapped = work_raw + effective_buffer - window_minutes + safety_offset_minutes
+    trig_day_shift, trig_mod = divmod(trig_unwrapped, 1440)
+    expected_refresh_mod = (trig_mod + window_minutes) % 1440
+
+    wake_unwrapped = trig_unwrapped - wake_lead_minutes
+    wake_day_shift, wake_mod = divmod(wake_unwrapped, 1440)
+
+    if trig_day_shift < 0:
+        warnings.append(
+            f"由于开工时间较早（{work_start}），预热触发点跨到了前一天晚上 {format_hhmm(trig_mod)}，"
+            "已自动将触发星期整体前移一天。"
+        )
+
+    return SchedulePlan(
+        work_start=work_start,
+        refresh_target=format_hhmm(expected_refresh_mod),
+        trigger_time=format_hhmm(trig_mod),
+        trigger_days=shift_days(base_days, trig_day_shift),
+        trigger_day_shift=trig_day_shift,
+        wake_time=format_hhmm(wake_mod),
+        wake_days=shift_days(base_days, wake_day_shift),
+        wake_day_shift=wake_day_shift,
+        window_hours=window_hours,
+        buffer_minutes=effective_buffer,
+        safety_offset_minutes=safety_offset_minutes,
+        wake_lead_minutes=wake_lead_minutes,
+        usable_round1_minutes=effective_buffer + safety_offset_minutes,
+        warnings=warnings,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Environment & Binary Resolution
+# ---------------------------------------------------------------------------
+
+
+def build_augmented_env(extra_paths: Optional[Sequence[str]] = None) -> Dict[str, str]:
+    """Return process env with standard user CLI paths injected for launchd/cron."""
+    env = os.environ.copy()
+    home = str(Path.home())
+    candidates = [
+        f"{home}/.local/bin",
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ]
+    if extra_paths:
+        candidates = list(extra_paths) + candidates
+
+    current = env.get("PATH", "").split(os.pathsep) if env.get("PATH") else []
+    merged: List[str] = []
+    for item in current + candidates:
+        if item and item not in merged:
+            merged.append(item)
+    env["PATH"] = os.pathsep.join(merged)
+    return env
+
+
+def resolve_binary(name: str, env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """Find executable using augmented PATH."""
+    use_env = env or build_augmented_env()
+    return shutil.which(name, path=use_env.get("PATH"))
+
+
+def wait_for_network(
+    timeout_seconds: int = 45,
+    hosts: Sequence[Tuple[str, int]] = (("1.1.1.1", 443), ("8.8.8.8", 443)),
+) -> bool:
+    """
+    Wait until outbound TCP connectivity is available (handles macOS sleep wake delay).
+    Returns True if reachable, False on timeout.
+    """
+    if timeout_seconds <= 0:
+        return True
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        for host, port in hosts:
+            try:
+                with socket.create_connection((host, port), timeout=3):
+                    return True
+            except OSError:
+                continue
+        time.sleep(2)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Antigravity Usage Probe (Zero-Token Live 5h Window Check)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class QuotaBucketStatus:
+    bucket_id: str
+    group_name: str
+    remaining_fraction: float
+    reset_time_iso: Optional[str]
+    active: bool
+    description: str = ""
+
+
+def parse_agy_usage_json(raw_json: str, now_utc: Optional[datetime] = None) -> Dict[str, QuotaBucketStatus]:
+    """Parse `agy usage --json` stdout into a map keyed by bucket id ('gemini-5h', '3p-5h', etc.)."""
+    now = now_utc or datetime.now(timezone.utc)
+    payload = json.loads(raw_json)
+    groups = payload.get("command", {}).get("data", {}).get("groups", [])
+    result: Dict[str, QuotaBucketStatus] = {}
+    for group in groups:
+        gname = str(group.get("name", ""))
+        for bucket in group.get("buckets", []):
+            bid = str(bucket.get("id", ""))
+            window = str(bucket.get("window", ""))
+            rem = float(bucket.get("remaining_fraction", 1.0))
+            reset_iso = bucket.get("reset_time") or None
+            desc = str(bucket.get("description", ""))
+            reset_dt = parse_iso_utc(reset_iso) if reset_iso else None
+            is_active = bool(reset_dt is not None and reset_dt > now)
+            status = QuotaBucketStatus(
+                bucket_id=bid or f"{gname.lower()}-{window}",
+                group_name=gname,
+                remaining_fraction=rem,
+                reset_time_iso=reset_iso,
+                active=is_active,
+                description=desc,
+            )
+            if bid:
+                result[bid] = status
+            # Also store semantic fallback keys
+            if window == "5h":
+                if "gemini" in gname.lower() and "gemini-5h" not in result:
+                    result["gemini-5h"] = status
+                elif ("claude" in gname.lower() or "gpt" in gname.lower()) and "3p-5h" not in result:
+                    result["3p-5h"] = status
+    return result
+
+
+def fetch_agy_usage(
+    agy_bin: str,
+    env: Dict[str, str],
+    timeout_sec: int = 30,
+) -> Tuple[Optional[Dict[str, QuotaBucketStatus]], Optional[str]]:
+    """Run `agy usage --json` and return parsed bucket status map or error string."""
+    try:
+        proc = subprocess.run(
+            [agy_bin, "usage", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"agy usage 超时 ({timeout_sec}s)"
+    except OSError as exc:
+        return None, f"执行 agy usage 失败: {exc}"
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()[:200]
+        return None, f"agy usage 返回非零状态 ({proc.returncode}): {err}"
+
+    try:
+        return parse_agy_usage_json(proc.stdout), None
+    except (ValueError, KeyError, TypeError) as exc:
+        return None, f"解析 agy usage JSON 失败: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# Provider Command Builders & Output Parsers
+# ---------------------------------------------------------------------------
+
+
+def build_provider_command(
+    provider: str,
+    provider_cfg: Dict[str, Any],
+    sandbox_dir: Path,
+    env: Dict[str, str],
+) -> Tuple[List[str], Optional[str]]:
+    """
+    Build the exact minimal-token CLI command for a provider.
+    Returns (argv, error_message).
+    """
+    prompt = str(provider_cfg.get("prompt") or "Reply with OK only.")
+    model = provider_cfg.get("model")
+
+    if provider in ("agy-gemini", "agy-3p"):
+        agy_bin = provider_cfg.get("bin") or resolve_binary("agy", env)
+        if not agy_bin:
+            return [], "未找到 agy 可执行文件"
+        cmd = [
+            agy_bin,
+            "-p",
+            "--disable-slash-commands",
+            "--effort",
+            str(provider_cfg.get("effort") or "low"),
+            "--output-format",
+            "json",
+            "--print-timeout",
+            f"{int(provider_cfg.get('timeout_seconds', 60))}s",
+        ]
+        if model:
+            cmd.extend(["--model", str(model)])
+        elif provider == "agy-3p":
+            return [], "agy-3p 需要在配置中显式指定 Claude/GPT 模型（例如 claude-sonnet-5-5-low，可通过 `agy models` 查看）"
+        cmd.append(prompt)
+        return cmd, None
+
+    if provider == "claude":
+        claude_bin = provider_cfg.get("bin") or resolve_binary("claude", env)
+        if not claude_bin:
+            return [], "未找到 claude 可执行文件"
+        cmd = [
+            claude_bin,
+            "-p",
+            "--no-session-persistence",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--system-prompt",
+            "Reply with OK only.",
+            "--effort",
+            str(provider_cfg.get("effort") or "low"),
+            "--permission-prompts",
+            "none",
+            "--output-format",
+            "json",
+        ]
+        if model:
+            cmd.extend(["--model", str(model)])
+        cmd.append("OK")
+        return cmd, None
+
+    if provider == "codex":
+        codex_bin = provider_cfg.get("bin") or resolve_binary("codex", env)
+        if not codex_bin:
+            return [], "未找到 codex 可执行文件"
+        cmd = [
+            codex_bin,
+            "exec",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--no-read-memories",
+            "--no-subagents",
+            "--ignore-rules",
+            "--effort",
+            str(provider_cfg.get("effort") or "low"),
+            "--reasoning-summary",
+            "none",
+            "--verbosity",
+            "low",
+            "-s",
+            "read-only",
+            "-C",
+            str(sandbox_dir),
+            "--json",
+        ]
+        if model:
+            cmd.extend(["-m", str(model)])
+        cmd.append(prompt)
+        return cmd, None
+
+    if provider == "custom":
+        raw_cmd = provider_cfg.get("command")
+        if not isinstance(raw_cmd, list) or not raw_cmd:
+            return [], "custom provider 需要在配置中提供非空 command 数组"
+        return [str(x) for x in raw_cmd], None
+
+    return [], f"不支持的 provider: {provider}"
+
+
+def parse_provider_output(provider: str, stdout: str) -> Dict[str, Any]:
+    """Best-effort extract token usage and response snippet from CLI output."""
+    info: Dict[str, Any] = {}
+    text = stdout.strip()
+    if not text:
+        return info
+
+    if provider in ("agy-gemini", "agy-3p"):
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                usage = data.get("usage")
+                if isinstance(usage, dict):
+                    info["usage"] = usage
+                if "response" in data:
+                    info["reply"] = str(data["response"])[:120]
+                if "status" in data:
+                    info["cli_status"] = data["status"]
+        except ValueError:
+            info["reply"] = text[:120]
+        return info
+
+    if provider == "claude":
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                usage = data.get("usage")
+                if isinstance(usage, dict):
+                    info["usage"] = {
+                        "input_tokens": usage.get("input_tokens"),
+                        "output_tokens": usage.get("output_tokens"),
+                        "cache_read_input_tokens": usage.get("cache_read_input_tokens"),
+                        "cache_creation_input_tokens": usage.get("cache_creation_input_tokens"),
+                    }
+                if "total_cost_usd" in data:
+                    info["cost_usd"] = data["total_cost_usd"]
+                if "result" in data:
+                    info["reply"] = str(data["result"])[:120]
+                if data.get("is_error"):
+                    info["cli_error"] = True
+        except ValueError:
+            info["reply"] = text[:120]
+        return info
+
+    if provider == "codex":
+        usage: Dict[str, Any] = {}
+        reply = ""
+        for line in text.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                evt = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(evt, dict):
+                continue
+            if isinstance(evt.get("usage"), dict):
+                usage = evt["usage"]
+            item = evt.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                if item.get("text"):
+                    reply = str(item["text"])[:120]
+            elif evt.get("type") == "message" and evt.get("content"):
+                reply = str(evt["content"])[:120]
+        if usage:
+            info["usage"] = usage
+        if reply:
+            info["reply"] = reply
+        return info
+
+    info["reply"] = text[:120]
+    return info
+
+
+# ---------------------------------------------------------------------------
+# Config & History Persistence
+# ---------------------------------------------------------------------------
+
+
+def default_config(
+    plan: SchedulePlan,
+    providers: Sequence[str],
+    timezone_name: str,
+    agy_gemini_model: Optional[str] = "gemini-4-carbon-low",
+    agy_3p_model: Optional[str] = "claude-sonnet-5-5-low",
+    claude_model: Optional[str] = "haiku",
+    codex_model: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Create canonical config JSON dict."""
+    prov_map: Dict[str, Any] = {}
+    for p in providers:
+        if p == "agy-gemini":
+            prov_map[p] = {
+                "enabled": True,
+                "model": agy_gemini_model,
+                "effort": "low",
+                "prompt": "Reply with OK only.",
+                "skip_if_active": True,
+                "verify_after": True,
+                "timeout_seconds": 60,
+            }
+        elif p == "agy-3p":
+            prov_map[p] = {
+                "enabled": True,
+                "model": agy_3p_model,
+                "effort": "low",
+                "prompt": "Reply with OK only.",
+                "skip_if_active": True,
+                "verify_after": True,
+                "timeout_seconds": 60,
+            }
+        elif p == "claude":
+            prov_map[p] = {
+                "enabled": True,
+                "model": claude_model,
+                "effort": "low",
+                "timeout_seconds": 60,
+            }
+        elif p == "codex":
+            prov_map[p] = {
+                "enabled": True,
+                "model": codex_model,
+                "effort": "low",
+                "prompt": "Reply with OK only.",
+                "timeout_seconds": 60,
+            }
+        elif p == "custom":
+            prov_map[p] = {
+                "enabled": False,
+                "command": [],
+                "timeout_seconds": 60,
+            }
+
+    return {
+        "version": 1,
+        "timezone": timezone_name,
+        "schedule": {
+            "work_start": plan.work_start,
+            "refresh_target": plan.refresh_target,
+            "trigger_time": plan.trigger_time,
+            "trigger_days": plan.trigger_days,
+            "wake_time": plan.wake_time,
+            "wake_days": plan.wake_days,
+            "window_hours": plan.window_hours,
+            "buffer_minutes": plan.buffer_minutes,
+            "safety_offset_minutes": plan.safety_offset_minutes,
+            "wake_lead_minutes": plan.wake_lead_minutes,
+        },
+        "runtime": {
+            "wait_network_seconds": 45,
+            "debounce_minutes": 15,
+            "sandbox_dir": str(DEFAULT_SANDBOX_DIR),
+        },
+        "providers": prov_map,
+    }
+
+
+def load_config(config_path: Path) -> Dict[str, Any]:
+    if not config_path.exists():
+        raise FileNotFoundError(
+            f"配置文件不存在: {config_path}\n请先运行 `quota_warmup.py configure ...` 生成配置。"
+        )
+    return json.loads(config_path.read_text(encoding="utf-8"))
+
+
+def save_config(config_path: Path, cfg: Dict[str, Any]) -> None:
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(
+        json.dumps(cfg, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def append_history(history_path: Path, record: Dict[str, Any]) -> None:
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    with history_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def read_history(history_path: Path, limit: int = 20) -> List[Dict[str, Any]]:
+    if not history_path.exists():
+        return []
+    lines = history_path.read_text(encoding="utf-8").splitlines()
+    records: List[Dict[str, Any]] = []
+    for line in lines[-max(limit * 3, 50) :]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            continue
+    return records[-limit:]
+
+
+def was_recently_warmed(
+    history_path: Path,
+    provider: str,
+    debounce_minutes: int,
+    now_utc: Optional[datetime] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return latest 'warmed' record if provider succeeded within debounce_minutes."""
+    if debounce_minutes <= 0:
+        return None
+    now = now_utc or datetime.now(timezone.utc)
+    cutoff = now - timedelta(minutes=debounce_minutes)
+    for rec in reversed(read_history(history_path, limit=50)):
+        if rec.get("provider") != provider:
+            continue
+        if rec.get("status") != "warmed":
+            continue
+        ts = parse_iso_utc(str(rec.get("timestamp_utc", "")))
+        if ts and ts >= cutoff:
+            return rec
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Execution Runner
+# ---------------------------------------------------------------------------
+
+
+def run_provider_warmup(
+    provider: str,
+    provider_cfg: Dict[str, Any],
+    *,
+    sandbox_dir: Path,
+    history_path: Path,
+    env: Dict[str, str],
+    window_hours: float = 5.0,
+    debounce_minutes: int = 15,
+    dry_run: bool = False,
+    force: bool = False,
+    agy_usage_cache: Optional[Dict[str, QuotaBucketStatus]] = None,
+) -> Dict[str, Any]:
+    """Execute or dry-run a single provider warmup and return a structured result."""
+    now_utc = datetime.now(timezone.utc)
+    started = time.monotonic()
+    record: Dict[str, Any] = {
+        "timestamp_utc": now_utc.isoformat().replace("+00:00", "Z"),
+        "timestamp_local": format_local_dt(now_utc),
+        "provider": provider,
+        "status": "pending",
+        "dry_run": dry_run,
+    }
+
+    # 1. Local debounce check (prevents accidental double-fire on rapid retries)
+    if not force and not dry_run:
+        recent = was_recently_warmed(history_path, provider, debounce_minutes, now_utc)
+        if recent is not None:
+            record["status"] = "skipped_debounced"
+            record["reason"] = (
+                f"距上次成功预热不足 {debounce_minutes} 分钟（上次：{recent.get('timestamp_local')}），已跳过"
+            )
+            record["duration_seconds"] = round(time.monotonic() - started, 2)
+            return record
+
+    # 2. Live 5h window pre-check for Antigravity pools (zero tokens)
+    if provider in ("agy-gemini", "agy-3p") and provider_cfg.get("skip_if_active", True):
+        bucket_key = "gemini-5h" if provider == "agy-gemini" else "3p-5h"
+        usage_map = agy_usage_cache
+        if usage_map is None:
+            agy_bin = provider_cfg.get("bin") or resolve_binary("agy", env)
+            if agy_bin:
+                usage_map, probe_err = fetch_agy_usage(agy_bin, env)
+                if probe_err:
+                    record["precheck_warning"] = probe_err
+        if usage_map and bucket_key in usage_map:
+            bucket = usage_map[bucket_key]
+            record["precheck_remaining"] = round(bucket.remaining_fraction * 100, 1)
+            record["precheck_reset_time_utc"] = bucket.reset_time_iso
+            if bucket.active and not force:
+                reset_dt = parse_iso_utc(bucket.reset_time_iso or "")
+                local_reset = format_local_dt(reset_dt) if reset_dt else str(bucket.reset_time_iso)
+                record["status"] = "skipped_already_active"
+                record["reason"] = (
+                    f"5小时窗口已处于激活状态（剩余 {record['precheck_remaining']}%，将于 {local_reset} 刷新），无需重复消耗 token"
+                )
+                record["expected_reset_local"] = local_reset
+                record["duration_seconds"] = round(time.monotonic() - started, 2)
+                return record
+
+    # 3. Build command
+    cmd, err = build_provider_command(provider, provider_cfg, sandbox_dir, env)
+    if err:
+        record["status"] = "failed"
+        record["error"] = err
+        record["duration_seconds"] = round(time.monotonic() - started, 2)
+        return record
+
+    record["command"] = cmd
+
+    if dry_run:
+        est_reset = now_utc + timedelta(hours=window_hours)
+        record["status"] = "dry_run"
+        record["expected_reset_local"] = format_local_dt(est_reset)
+        record["duration_seconds"] = round(time.monotonic() - started, 2)
+        return record
+
+    # 4. Execute minimal-token ping inside empty sandbox dir
+    sandbox_dir.mkdir(parents=True, exist_ok=True)
+    timeout_sec = int(provider_cfg.get("timeout_seconds", 60))
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(sandbox_dir),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        record["status"] = "failed"
+        record["error"] = f"执行超时 ({timeout_sec}s)"
+        record["duration_seconds"] = round(time.monotonic() - started, 2)
+        return record
+    except OSError as exc:
+        record["status"] = "failed"
+        record["error"] = f"启动命令失败: {exc}"
+        record["duration_seconds"] = round(time.monotonic() - started, 2)
+        return record
+
+    parsed = parse_provider_output(provider, proc.stdout)
+    record.update(parsed)
+
+    if proc.returncode != 0 or parsed.get("cli_error"):
+        record["status"] = "failed"
+        record["returncode"] = proc.returncode
+        err_msg = (proc.stderr or proc.stdout).strip()[:240]
+        record["error"] = err_msg or f"退出码 {proc.returncode}"
+        record["duration_seconds"] = round(time.monotonic() - started, 2)
+        return record
+
+    record["status"] = "warmed"
+    est_reset = datetime.now(timezone.utc) + timedelta(hours=window_hours)
+    record["expected_reset_local"] = format_local_dt(est_reset)
+
+    # 5. Optional post-check for Antigravity to get exact server reset_time
+    if provider in ("agy-gemini", "agy-3p") and provider_cfg.get("verify_after", True):
+        agy_bin = provider_cfg.get("bin") or resolve_binary("agy", env)
+        bucket_key = "gemini-5h" if provider == "agy-gemini" else "3p-5h"
+        if agy_bin:
+            after_map, after_err = fetch_agy_usage(agy_bin, env)
+            if after_map and bucket_key in after_map and after_map[bucket_key].reset_time_iso:
+                reset_dt = parse_iso_utc(after_map[bucket_key].reset_time_iso)
+                record["verified_reset_time_utc"] = after_map[bucket_key].reset_time_iso
+                if reset_dt:
+                    record["expected_reset_local"] = format_local_dt(reset_dt)
+            elif after_err:
+                record["postcheck_warning"] = after_err
+
+    record["duration_seconds"] = round(time.monotonic() - started, 2)
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Scheduler Generators (macOS launchd / Linux cron / Antigravity sidecar)
+# ---------------------------------------------------------------------------
+
+
+def build_launchd_plist(
+    *,
+    script_path: Path,
+    config_path: Path,
+    log_dir: Path,
+    trigger_time: str,
+    trigger_days: Sequence[int],
+    python_bin: str,
+    env_path: str,
+    label: str = LAUNCHD_LABEL,
+) -> Dict[str, Any]:
+    """Generate macOS launchd LaunchAgent plist dictionary."""
+    hour, minute = parse_hhmm(trigger_time)
+    uniq_days = sorted(set(trigger_days))
+    if uniq_days == [0, 1, 2, 3, 4, 5, 6]:
+        calendar_interval: Any = {"Hour": hour, "Minute": minute}
+    else:
+        calendar_interval = [
+            {"Weekday": day, "Hour": hour, "Minute": minute} for day in uniq_days
+        ]
+
+    return {
+        "Label": label,
+        "ProgramArguments": [
+            python_bin,
+            str(script_path.resolve()),
+            "run",
+            "--config",
+            str(config_path.resolve()),
+        ],
+        "StartCalendarInterval": calendar_interval,
+        "RunAtLoad": False,
+        "KeepAlive": False,
+        "StandardOutPath": str((log_dir / "launchd.stdout.log").resolve()),
+        "StandardErrorPath": str((log_dir / "launchd.stderr.log").resolve()),
+        "EnvironmentVariables": {
+            "PATH": env_path,
+            "PYTHONUNBUFFERED": "1",
+        },
+    }
+
+
+def build_cron_line(
+    *,
+    script_path: Path,
+    config_path: Path,
+    log_dir: Path,
+    trigger_time: str,
+    trigger_days: Sequence[int],
+    python_bin: str,
+) -> str:
+    """Generate standard crontab entry for Linux/macOS cron users."""
+    hour, minute = parse_hhmm(trigger_time)
+    dow = days_to_cron_field(trigger_days)
+    log_file = (log_dir / "cron.log").resolve()
+    return (
+        f"{minute} {hour} * * {dow} "
+        f'"{python_bin}" "{script_path.resolve()}" run --config "{config_path.resolve()}" '
+        f'>> "{log_file}" 2>&1'
+    )
+
+
+def build_antigravity_sidecar(
+    *,
+    timezone_name: str,
+    trigger_time: str,
+    trigger_days: Sequence[int],
+    display_name: str = "Daily AI Quota Warmup",
+) -> Dict[str, Any]:
+    """Generate Antigravity native Automation sidecar.json (for Antigravity-only mode)."""
+    hour, minute = parse_hhmm(trigger_time)
+    dow = days_to_cron_field(trigger_days)
+    cron_expr = f"CRON_TZ={timezone_name} {minute} {hour} * * {dow}"
+    return {
+        "builtin": "schedule",
+        "args": [
+            cron_expr,
+            "agentapi",
+            "new-conversation",
+            "--",
+            "Reply with OK only. Do not call any tools or read any files.",
+        ],
+        "restart_policy": "always",
+        "display_name": display_name,
+        "description": (
+            f"Pre-warms the Antigravity 5-hour quota window at {trigger_time} "
+            f"({timezone_name}, {days_to_human(trigger_days)}) with a minimal-token reply."
+        ),
+    }
+
+
+def build_pmset_commands(wake_time: str, wake_days: Sequence[int]) -> Dict[str, str]:
+    """Return exact macOS pmset commands to schedule and cancel repeating wake."""
+    hour, minute = parse_hhmm(wake_time)
+    days_str = days_to_pmset_string(wake_days)
+    return {
+        "enable": f"sudo pmset repeat wake {days_str} {hour:02d}:{minute:02d}:00",
+        "enable_wakeorpoweron": f"sudo pmset repeat wakeorpoweron {days_str} {hour:02d}:{minute:02d}:00",
+        "check": "pmset -g sched",
+        "cancel": "sudo pmset repeat cancel",
+    }
+
+
+def get_launchd_status(label: str = LAUNCHD_LABEL) -> Tuple[bool, str]:
+    """Check if the LaunchAgent is currently loaded in macOS launchd."""
+    if platform.system() != "Darwin":
+        return False, "非 macOS 环境"
+    uid = os.getuid()
+    proc = subprocess.run(
+        ["launchctl", "print", f"gui/{uid}/{label}"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 0:
+        return True, f"已加载 (gui/{uid}/{label})"
+    return False, "未加载"
+
+
+# ---------------------------------------------------------------------------
+# CLI Subcommand Handlers
+# ---------------------------------------------------------------------------
+
+
+def print_plan(plan: SchedulePlan, as_json: bool = False) -> None:
+    if as_json:
+        print(json.dumps(asdict(plan), ensure_ascii=False, indent=2))
+        return
+
+    print("=== 额度预热时间规划 (Quota Warmup Plan) ===")
+    if plan.work_start:
+        print(f"  开工时间        : {plan.work_start}")
+    print(f"  窗口长度        : {plan.window_hours:g} 小时")
+    print(f"  预热激活时间    : {plan.trigger_time}  [{days_to_human(plan.trigger_days)}]")
+    offset_note = (
+        f"  (含 +{plan.safety_offset_minutes} 分钟防漂移余量)"
+        if plan.safety_offset_minutes > 0
+        else ""
+    )
+    print(f"  预计刷新时间    : {plan.refresh_target}{offset_note}")
+    if plan.usable_round1_minutes is not None:
+        print(f"  首轮可用缓冲    : 约 {plan.usable_round1_minutes} 分钟，随后无缝衔接第二轮满额")
+    print(
+        f"  建议 Mac 唤醒   : {plan.wake_time}  [{days_to_human(plan.wake_days)}] "
+        f"(提前 {plan.wake_lead_minutes} 分钟连网)"
+    )
+    for w in plan.warnings:
+        print(f"  [!] 提示: {w}")
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    plan = compute_schedule(
+        work_start=args.work_start,
+        buffer_minutes=args.buffer_minutes,
+        refresh_at=args.refresh_at,
+        trigger_at=args.trigger_at,
+        window_hours=args.window_hours,
+        safety_offset_minutes=args.safety_offset,
+        wake_lead_minutes=args.wake_lead,
+        days_spec=args.days,
+    )
+    print_plan(plan, as_json=args.json)
+    return 0
+
+
+def cmd_configure(args: argparse.Namespace) -> int:
+    plan = compute_schedule(
+        work_start=args.work_start,
+        buffer_minutes=args.buffer_minutes,
+        refresh_at=args.refresh_at,
+        trigger_at=args.trigger_at,
+        window_hours=args.window_hours,
+        safety_offset_minutes=args.safety_offset,
+        wake_lead_minutes=args.wake_lead,
+        days_spec=args.days,
+    )
+    providers = [p.strip() for p in args.providers.split(",") if p.strip()]
+    invalid = [p for p in providers if p not in ALL_SUPPORTED_PROVIDERS]
+    if invalid:
+        raise ValueError(f"不支持的 provider: {invalid}，可选: {', '.join(ALL_SUPPORTED_PROVIDERS)}")
+    if not providers:
+        raise ValueError("至少需要启用一个 provider")
+
+    tz_name = args.timezone or detect_iana_timezone()
+    cfg = default_config(
+        plan,
+        providers=providers,
+        timezone_name=tz_name,
+        agy_gemini_model=args.agy_gemini_model,
+        agy_3p_model=args.agy_3p_model,
+        claude_model=args.claude_model,
+        codex_model=args.codex_model,
+    )
+
+    config_path = Path(args.config).expanduser()
+    if args.print_only:
+        print(json.dumps(cfg, ensure_ascii=False, indent=2))
+        return 0
+
+    save_config(config_path, cfg)
+    DEFAULT_SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
+    DEFAULT_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    print(f"[OK] 配置已写入: {config_path}")
+    print_plan(plan, as_json=False)
+    print(f"  启用平台        : {', '.join(providers)}")
+    print(f"  时区            : {tz_name}")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    config_path = Path(args.config).expanduser()
+    cfg = load_config(config_path)
+    env = build_augmented_env(cfg.get("runtime", {}).get("extra_paths"))
+
+    runtime = cfg.get("runtime", {})
+    sandbox_dir = Path(runtime.get("sandbox_dir") or DEFAULT_SANDBOX_DIR).expanduser()
+    history_path = Path(args.history).expanduser()
+    window_hours = float(cfg.get("schedule", {}).get("window_hours", 5.0))
+    debounce_minutes = int(runtime.get("debounce_minutes", 15))
+    wait_net = (
+        args.wait_network
+        if args.wait_network is not None
+        else int(runtime.get("wait_network_seconds", 45))
+    )
+
+    # Determine selected providers
+    cfg_providers: Dict[str, Any] = cfg.get("providers", {})
+    if args.provider:
+        target_providers = [p.strip() for p in args.provider.split(",") if p.strip()]
+    else:
+        target_providers = [
+            name for name, pcfg in cfg_providers.items() if pcfg.get("enabled", True)
+        ]
+
+    if not target_providers:
+        print("[!] 没有已启用的 provider，请在配置文件中至少启用一个。")
+        return 1
+
+    # Network wait only for real runs
+    if not args.dry_run and wait_net > 0:
+        if not wait_for_network(timeout_seconds=wait_net):
+            err_rec = {
+                "timestamp_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "timestamp_local": format_local_dt(datetime.now(timezone.utc)),
+                "provider": ",".join(target_providers),
+                "status": "failed",
+                "error": f"等待网络连接超时 ({wait_net}s)，可能尚未从休眠恢复 Wi-Fi",
+            }
+            append_history(history_path, err_rec)
+            print(f"[FAIL] {err_rec['error']}")
+            return 1
+
+    # Fetch agy usage once if any agy provider is selected (avoids duplicate probes)
+    agy_usage_cache: Optional[Dict[str, QuotaBucketStatus]] = None
+    if any(p in ("agy-gemini", "agy-3p") for p in target_providers) and not args.skip_precheck:
+        agy_bin = resolve_binary("agy", env)
+        if agy_bin:
+            agy_usage_cache, _ = fetch_agy_usage(agy_bin, env)
+
+    results: List[Dict[str, Any]] = []
+    any_failed = False
+    for prov in target_providers:
+        pcfg = dict(cfg_providers.get(prov, {"enabled": True}))
+        if args.skip_precheck:
+            pcfg["skip_if_active"] = False
+            pcfg["verify_after"] = False
+        res = run_provider_warmup(
+            prov,
+            pcfg,
+            sandbox_dir=sandbox_dir,
+            history_path=history_path,
+            env=env,
+            window_hours=window_hours,
+            debounce_minutes=debounce_minutes,
+            dry_run=args.dry_run,
+            force=args.force,
+            agy_usage_cache=agy_usage_cache,
+        )
+        results.append(res)
+        if not args.dry_run:
+            append_history(history_path, res)
+        if res.get("status") == "failed":
+            any_failed = True
+
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    else:
+        for r in results:
+            st = r["status"]
+            prov = r["provider"]
+            dur = r.get("duration_seconds", 0)
+            if st == "warmed":
+                usage_str = f" | usage={r['usage']}" if "usage" in r else ""
+                print(
+                    f"[OK] {prov}: 已激活 ({dur}s) | 预计刷新: {r.get('expected_reset_local')}{usage_str}"
+                )
+            elif st in ("skipped_already_active", "skipped_debounced"):
+                print(f"[SKIP] {prov}: {r.get('reason')}")
+            elif st == "dry_run":
+                cmd_str = shlex.join(r.get("command", []))
+                print(f"[DRY-RUN] {prov}: {cmd_str}")
+                if r.get("precheck_reset_time_utc"):
+                    print(
+                        f"          当前实时探测: 剩余 {r.get('precheck_remaining')}%, "
+                        f"重置时间(UTC) {r.get('precheck_reset_time_utc')}"
+                    )
+            else:
+                print(f"[FAIL] {prov}: {r.get('error')} ({dur}s)")
+
+    return 1 if any_failed else 0
+
+
+def cmd_schedule(args: argparse.Namespace) -> int:
+    config_path = Path(args.config).expanduser()
+    cfg = load_config(config_path)
+    sched = cfg["schedule"]
+    tz_name = cfg.get("timezone") or detect_iana_timezone()
+    env = build_augmented_env(cfg.get("runtime", {}).get("extra_paths"))
+    script_path = Path(__file__).resolve()
+    python_bin = sys.executable or resolve_binary("python3", env) or "/usr/bin/python3"
+
+    backend = args.backend
+    if backend == "auto":
+        backend = "launchd" if platform.system() == "Darwin" else "cron"
+
+    if backend == "launchd":
+        plist_data = build_launchd_plist(
+            script_path=script_path,
+            config_path=config_path,
+            log_dir=DEFAULT_LOG_DIR,
+            trigger_time=sched["trigger_time"],
+            trigger_days=sched["trigger_days"],
+            python_bin=python_bin,
+            env_path=env["PATH"],
+        )
+        plist_xml = plistlib.dumps(plist_data).decode("utf-8")
+        plist_path = Path(args.output).expanduser() if args.output else DEFAULT_PLIST_PATH
+
+        if not args.install:
+            print(f"# 预览 LaunchAgent 配置（目标路径: {plist_path}）")
+            print("# 添加 --install 参数即可写入并注册到 macOS launchd")
+            print(plist_xml)
+            return 0
+
+        if platform.system() != "Darwin":
+            print("[FAIL] --install launchd 仅支持 macOS。")
+            return 1
+
+        DEFAULT_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        plist_path.parent.mkdir(parents=True, exist_ok=True)
+        uid = os.getuid()
+        # Unload existing agent if present (ignore errors if not loaded)
+        subprocess.run(
+            ["launchctl", "bootout", f"gui/{uid}/{LAUNCHD_LABEL}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+        plist_path.write_text(plist_xml, encoding="utf-8")
+        proc = subprocess.run(
+            ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            print(f"[FAIL] launchctl bootstrap 失败: {(proc.stderr or proc.stdout).strip()}")
+            return 1
+        print(f"[OK] macOS LaunchAgent 已安装并加载: {plist_path}")
+        print(
+            f"     触发时间: {sched['trigger_time']} [{days_to_human(sched['trigger_days'])}]"
+        )
+        return 0
+
+    if backend == "cron":
+        line = build_cron_line(
+            script_path=script_path,
+            config_path=config_path,
+            log_dir=DEFAULT_LOG_DIR,
+            trigger_time=sched["trigger_time"],
+            trigger_days=sched["trigger_days"],
+            python_bin=python_bin,
+        )
+        print("# 将以下一行加入 `crontab -e`：")
+        print(line)
+        return 0
+
+    if backend == "antigravity-sidecar":
+        sidecar = build_antigravity_sidecar(
+            timezone_name=tz_name,
+            trigger_time=sched["trigger_time"],
+            trigger_days=sched["trigger_days"],
+        )
+        sidecar_json = json.dumps(sidecar, ensure_ascii=False, indent=2) + "\n"
+        out_path = Path(args.output).expanduser() if args.output else DEFAULT_ANTIGRAVITY_SIDECAR_PATH
+        if not args.install:
+            print(f"# 预览 Antigravity 原生 Automation 配置（目标路径: {out_path}）")
+            print("# 注意：写入后需在 Antigravity Automations 面板中手动开启开关")
+            print(sidecar_json)
+            return 0
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(sidecar_json, encoding="utf-8")
+        print(f"[OK] Antigravity Automation 配置已写入: {out_path}")
+        print("     请打开 Antigravity Automations 面板手动启用 'Daily AI Quota Warmup'。")
+        return 0
+
+    print(f"[FAIL] 未知 backend: {backend}")
+    return 1
+
+
+def cmd_wake(args: argparse.Namespace) -> int:
+    config_path = Path(args.config).expanduser()
+    cfg = load_config(config_path)
+    sched = cfg["schedule"]
+    cmds = build_pmset_commands(sched["wake_time"], sched["wake_days"])
+
+    print("=== macOS 睡眠定时唤醒指南 (pmset) ===")
+    print(
+        f"计划唤醒时间 : {sched['wake_time']} [{days_to_human(sched['wake_days'])}] "
+        f"（比预热时间 {sched['trigger_time']} 提前 {sched.get('wake_lead_minutes', 2)} 分钟）"
+    )
+    print()
+    print("1) 查看当前已有的定时唤醒（避免覆盖已有规则）：")
+    print(f"   {cmds['check']}")
+    print("2) 设置每天/工作日自动唤醒（需管理员密码，在终端中手动执行）：")
+    print(f"   {cmds['enable']}")
+    print("   （如果希望关机状态也能自动开机，可用 wakeorpoweron）：")
+    print(f"   {cmds['enable_wakeorpoweron']}")
+    print("3) 取消定时唤醒：")
+    print(f"   {cmds['cancel']}")
+    print()
+    print("注意事项：")
+    print("- macOS 的 `pmset repeat` 全机仅支持保留一条重复计划，重复设置会覆盖旧计划。")
+    print("- MacBook 合盖睡眠时，插着电源可触发 DarkWake 执行后台定时任务；纯电池合盖可能跳过唤醒。")
+
+    if platform.system() == "Darwin":
+        proc = subprocess.run(
+            ["pmset", "-g", "sched"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+        existing = (proc.stdout or "").strip()
+        print()
+        print("当前本机 `pmset -g sched` 输出：")
+        print(existing if existing else "  (当前未设置任何定时唤醒)")
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    plist_path = Path(args.plist).expanduser() if args.plist else DEFAULT_PLIST_PATH
+    if platform.system() == "Darwin":
+        uid = os.getuid()
+        subprocess.run(
+            ["launchctl", "bootout", f"gui/{uid}/{LAUNCHD_LABEL}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+    if plist_path.exists():
+        plist_path.unlink()
+        print(f"[OK] 已卸载并删除 LaunchAgent: {plist_path}")
+    else:
+        print(f"[INFO] 未发现 LaunchAgent 文件: {plist_path}")
+
+    if args.purge:
+        if DEFAULT_STATE_DIR.exists():
+            shutil.rmtree(DEFAULT_STATE_DIR)
+            print(f"[OK] 已清理配置与日志目录: {DEFAULT_STATE_DIR}")
+    else:
+        print(f"[INFO] 配置文件与历史日志仍保留在 {DEFAULT_STATE_DIR}（加 --purge 可一并清除）")
+
+    print("[TIP] 如曾设置过 macOS 定时唤醒，请手动运行 `sudo pmset repeat cancel` 取消。")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    config_path = Path(args.config).expanduser()
+    history_path = Path(args.history).expanduser()
+    env = build_augmented_env()
+
+    print("=== Quota Warmup 运行面板 ===")
+    if config_path.exists():
+        cfg = load_config(config_path)
+        sched = cfg["schedule"]
+        enabled = [k for k, v in cfg.get("providers", {}).items() if v.get("enabled", True)]
+        print(f"配置文件       : {config_path}")
+        print(
+            f"预热计划       : {sched['trigger_time']} [{days_to_human(sched['trigger_days'])}] "
+            f"-> 预计 {sched['refresh_target']} 刷新 ({sched['window_hours']:g}h 窗口)"
+        )
+        if sched.get("work_start"):
+            print(f"作息锚点       : {sched['work_start']} 开工（首轮缓冲约 {sched.get('buffer_minutes')} 分钟）")
+        print(f"已启用平台     : {', '.join(enabled) if enabled else '(无)'}")
+    else:
+        print(f"配置文件       : 未初始化（{config_path}）")
+
+    loaded, detail = get_launchd_status()
+    print(f"macOS launchd  : {detail}")
+
+    if platform.system() == "Darwin":
+        pm = subprocess.run(
+            ["pmset", "-g", "sched"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+        sched_txt = " | ".join(line.strip() for line in pm.stdout.splitlines() if line.strip())
+        print(f"pmset 定时唤醒 : {sched_txt or '未配置'}")
+
+    # Live Antigravity 5h quota if available
+    if not args.no_live_probe:
+        agy_bin = resolve_binary("agy", env)
+        if agy_bin:
+            usage_map, err = fetch_agy_usage(agy_bin, env)
+            print()
+            print("--- Antigravity 实时 5 小时窗口状态 (agy usage) ---")
+            if usage_map:
+                for key in ("gemini-5h", "3p-5h"):
+                    if key in usage_map:
+                        b = usage_map[key]
+                        pct = round(b.remaining_fraction * 100, 1)
+                        if b.active and b.reset_time_iso:
+                            dt = parse_iso_utc(b.reset_time_iso)
+                            reset_str = format_local_dt(dt) if dt else b.reset_time_iso
+                            print(f"  {b.group_name:<22}: 剩余 {pct:>5.1f}% | 进行中 -> {reset_str} 刷新")
+                        else:
+                            print(f"  {b.group_name:<22}: 剩余 {pct:>5.1f}% | 未起表（满血待机）")
+            elif err:
+                print(f"  (探测失败: {err})")
+
+    records = read_history(history_path, limit=args.limit)
+    print()
+    print(f"--- 最近 {len(records)} 条预热记录 ({history_path}) ---")
+    if not records:
+        print("  (暂无历史记录)")
+    else:
+        for r in reversed(records):
+            ts = r.get("timestamp_local") or r.get("timestamp_utc")
+            prov = r.get("provider", "?")
+            st = r.get("status", "?")
+            extra = r.get("expected_reset_local") or r.get("reason") or r.get("error") or ""
+            print(f"  {ts} | {prov:<10} | {st:<22} | {extra}")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    env = build_augmented_env()
+    print("=== Quota Warmup 环境体检 (Doctor) ===")
+    print(f"OS / Python    : {platform.system()} {platform.release()} / Python {platform.python_version()}")
+    print(f"检测到时区     : {detect_iana_timezone()}")
+    print()
+    print("--- CLI 可执行文件探测 ---")
+    for cli in ("agy", "claude", "codex", "pmset", "launchctl"):
+        p = resolve_binary(cli, env)
+        print(f"  {cli:<10}: {p if p else 'NOT FOUND'}")
+
+    if platform.system() == "Darwin":
+        batt = subprocess.run(
+            ["pmset", "-g", "batt"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+        first_line = (batt.stdout or "").splitlines()[0] if batt.stdout else ""
+        print()
+        print(f"电源状态       : {first_line or '未知'}")
+        loaded, detail = get_launchd_status()
+        print(f"LaunchAgent    : {detail} ({DEFAULT_PLIST_PATH})")
+
+    config_path = Path(args.config).expanduser()
+    print(f"配置文件       : {'存在' if config_path.exists() else '未创建'} ({config_path})")
+    return 0
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    """Launch the local interactive Web UI."""
+    scripts_dir = Path(__file__).resolve().parent
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import quota_warmup_server  # noqa: E402
+
+    return quota_warmup_server.serve(
+        port=args.port,
+        open_browser=not args.no_open,
+        config_path=Path(args.config).expanduser(),
+        history_path=Path(args.history).expanduser(),
+        web_dir=Path(args.web_dir).expanduser(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Argument Parser
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="quota_warmup.py",
+        description="AI 5-hour quota pre-warming planner & multi-platform scheduler.",
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    def add_plan_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--work-start", help="实际起床/开始干活时间 (HH:MM，如 11:00)")
+        p.add_argument(
+            "--buffer-minutes",
+            type=int,
+            default=None,
+            help="期望第一轮额度先撑多久后立刻刷新（分钟，默认 60）",
+        )
+        p.add_argument("--refresh-at", help="或者直接指定期望第一轮刷新的时刻 (HH:MM，如 12:00)")
+        p.add_argument("--trigger-at", help="或者直接手动指定预热激活时刻 (HH:MM，如 07:02)")
+        p.add_argument("--window-hours", type=float, default=5.0, help="平台配额窗口时长（小时，默认 5）")
+        p.add_argument(
+            "--safety-offset",
+            type=int,
+            default=2,
+            help="向后偏移防时钟漂移/整点取整余量（分钟，默认 2）",
+        )
+        p.add_argument(
+            "--wake-lead",
+            type=int,
+            default=2,
+            help="macOS pmset 提前唤醒联网时长（分钟，默认 2）",
+        )
+        p.add_argument(
+            "--days",
+            default="daily",
+            help="生效日期：daily / weekdays / weekends 或 mon,tue,wed,thu,fri",
+        )
+
+    p_plan = sub.add_parser("plan", help="只计算并展示预热时间方案（不写入文件）")
+    add_plan_args(p_plan)
+    p_plan.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_plan.set_defaults(func=cmd_plan)
+
+    p_cfg = sub.add_parser("configure", help="生成/更新配置文件 (~/.quota-warmup/config.json)")
+    add_plan_args(p_cfg)
+    p_cfg.add_argument(
+        "--providers",
+        default="agy-gemini,claude,codex",
+        help="逗号分隔启用的平台：agy-gemini,agy-3p,claude,codex,custom",
+    )
+    p_cfg.add_argument("--agy-gemini-model", default="gemini-4-carbon-low", help="Antigravity Gemini 轻量模型")
+    p_cfg.add_argument("--agy-3p-model", default="claude-sonnet-5-5-low", help="Antigravity 3P 轻量模型")
+    p_cfg.add_argument("--claude-model", default="haiku", help="Claude Code 轻量模型别名（默认 haiku）")
+    p_cfg.add_argument("--codex-model", default=None, help="Codex 模型（默认跟随用户配置）")
+    p_cfg.add_argument("--timezone", default=None, help="IANA 时区名（默认自动探测，如 Asia/Shanghai）")
+    p_cfg.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
+    p_cfg.add_argument("--print-only", action="store_true", help="仅预览配置 JSON，不落盘")
+    p_cfg.set_defaults(func=cmd_configure)
+
+    p_run = sub.add_parser("run", help="执行一次极小 token 预热（支持 --dry-run）")
+    p_run.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
+    p_run.add_argument("--history", default=str(DEFAULT_HISTORY_PATH), help="历史日志 JSONL 路径")
+    p_run.add_argument("--provider", default=None, help="只运行指定平台（逗号分隔）")
+    p_run.add_argument("--dry-run", action="store_true", help="干跑模式：只打印命令与探测结果，不消耗任何 token")
+    p_run.add_argument("--force", action="store_true", help="忽略活跃窗口与防抖跳过检查，强制触发")
+    p_run.add_argument("--skip-precheck", action="store_true", help="跳过 agy usage 实时探测")
+    p_run.add_argument("--wait-network", type=int, default=None, help="等待联网超时秒数（0 表示不等待）")
+    p_run.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    p_run.set_defaults(func=cmd_run)
+
+    p_sched = sub.add_parser("schedule", help="生成/安装定时任务 (launchd / cron / antigravity-sidecar)")
+    p_sched.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
+    p_sched.add_argument(
+        "--backend",
+        choices=("auto", "launchd", "cron", "antigravity-sidecar"),
+        default="auto",
+        help="调度后端（macOS 默认 launchd，Linux 默认 cron）",
+    )
+    p_sched.add_argument("--install", action="store_true", help="实际写入并注册定时任务（默认仅预览）")
+    p_sched.add_argument("--output", default=None, help="自定义输出文件路径")
+    p_sched.set_defaults(func=cmd_schedule)
+
+    p_wake = sub.add_parser("wake", help="生成 macOS pmset 睡眠定时唤醒命令并检查现有计划")
+    p_wake.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
+    p_wake.set_defaults(func=cmd_wake)
+
+    p_status = sub.add_parser("status", help="查看当前预热计划、实时 5h 窗口状态与历史记录")
+    p_status.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
+    p_status.add_argument("--history", default=str(DEFAULT_HISTORY_PATH), help="历史日志路径")
+    p_status.add_argument("--limit", type=int, default=10, help="显示最近 N 条记录")
+    p_status.add_argument("--no-live-probe", action="store_true", help="跳过实时 agy usage 查询")
+    p_status.set_defaults(func=cmd_status)
+
+    p_doc = sub.add_parser("doctor", help="环境与依赖健康体检")
+    p_doc.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    p_un = sub.add_parser("uninstall", help="卸载 launchd 定时任务（可选 --purge 清理数据）")
+    p_un.add_argument("--plist", default=None, help="自定义 LaunchAgent plist 路径")
+    p_un.add_argument("--purge", action="store_true", help="同时删除 ~/.quota-warmup 配置和日志")
+    p_un.set_defaults(func=cmd_uninstall)
+
+    p_ui = sub.add_parser("ui", help="启动本地可视化交互控制面板 (http://127.0.0.1:18765)")
+    p_ui.add_argument("--port", type=int, default=18765, help="监听端口（默认 18765，被占用时自动顺延）")
+    p_ui.add_argument("--no-open", action="store_true", help="仅启动服务，不自动打开浏览器")
+    p_ui.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
+    p_ui.add_argument("--history", default=str(DEFAULT_HISTORY_PATH), help="历史日志路径")
+    p_ui.add_argument(
+        "--web-dir",
+        default=str(Path(__file__).resolve().parent.parent / "web"),
+        help="前端静态目录",
+    )
+    p_ui.set_defaults(func=cmd_ui)
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

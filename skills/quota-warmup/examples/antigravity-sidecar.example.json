@@ -1,0 +1,13 @@
+{
+  "builtin": "schedule",
+  "args": [
+    "CRON_TZ=Asia/Shanghai 2 7 * * *",
+    "agentapi",
+    "new-conversation",
+    "--",
+    "Reply with OK only. Do not call any tools or read any files."
+  ],
+  "restart_policy": "always",
+  "display_name": "Daily AI Quota Warmup",
+  "description": "Pre-warms the Antigravity 5-hour quota window at 07:02 (Asia/Shanghai, Daily) with a minimal-token reply."
+}

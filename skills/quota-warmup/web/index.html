@@ -1,0 +1,485 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f6fa">
+  <title>Quota Warmup · AI 额度错峰预热</title>
+  <link rel="icon" href="./assets/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 6.8v5.5l3.5 2"/></symbol>
+    <symbol id="i-display" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2.5"/><path d="M12 17v3m-4 0h8"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M2 18h20M4 21h16M6 15a6 6 0 0 1 12 0M12 2v3m-9 1 2.5 2.5m15.5-2.5-2.5 2.5M2 13h1m18 0h1"/></symbol>
+    <symbol id="i-work" viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="14" rx="2.7"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M2 12q10 5 20 0M12 13v3"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20.7 10a9 9 0 0 0-15-4L3 9m0-5v5h5m-4.7 5a9 9 0 0 0 15 4l2.7-3m0 5v-5h-5"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 3h11l5 5v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM7 3v6h9V3M7 21v-8h10v8"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13.5 2 4 13.5h7L10.5 22 20 10.5h-7Z" fill="currentColor"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7Zm-10 10 10 5 10-5M2 17l10 5 10-5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2.5"/><path d="M15 5V4a1.5 1.5 0 0 0-1.5-1.5h-9a2 2 0 0 0-2 2v9A1.5 1.5 0 0 0 4 15h1"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-tune" viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></symbol>
+    <symbol id="i-quota" viewBox="0 0 24 24"><path d="M4 19a10 10 0 1 1 16 0ZM12 14l5-6M6 12l1 .5M9 8l.5 1"/><circle cx="12" cy="14" r="1.4"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4v16l14-8Z" fill="currentColor"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/></symbol>
+    <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 11h18m-14 4h3m4 0h3"/></symbol>
+    <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 5v5h5M3.2 10a9 9 0 1 1 .3 5M12 7v5l3.5 2"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.6 15.6A9.5 9.5 0 0 1 8.4 3.4a9.3 9.3 0 1 0 12.2 12.2Z"/><path d="M17 3v6m-3-3h6"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4" ry="9.5"/><path d="M3 12h18"/></symbol>
+  </svg>
+
+  <a class="skip" href="#routine">跳到作息设置</a>
+  <header class="topbar">
+    <div class="qw-shell header-inner">
+      <h1><img src="./assets/mark.svg" width="38" height="38" alt="">Quota Warmup</h1>
+      <span class="brand-caption">AI 额度错峰预热</span>
+      <div class="header-actions">
+        <span class="zone"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg><span data-qw-out="env_tz">本地时区</span></span>
+        <a class="scheduler-state" href="#schedule" data-qw-launchd-badge data-state="idle">检查定时</a>
+        <button type="button" class="btn primary" data-qw-action="save-config"><svg class="icon" aria-hidden="true"><use href="#i-save"/></svg>保存配置</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="qw-shell">
+    <section class="hero" aria-label="24 小时预热计划">
+      <div class="sky">
+        <div class="horizon" aria-hidden="true">
+          <div class="stars"></div>
+          <div class="sun"></div>
+          <div class="mountains"></div>
+          <svg class="birds" viewBox="0 0 106 32" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round">
+            <path d="M2 11q6 0 8 4 2-5 7-6M26 4q4 0 6 3 1-3 6-4M45 16q4 0 6 3 1-3 5-4M79 24q4 0 5 3 1-3 4-4M35 24q2 0 3 2 1-2 3-2"/>
+          </svg>
+        </div>
+        <div class="metrics">
+          <div class="metric">
+            <span><svg class="icon" aria-hidden="true"><use href="#i-display"/></svg>Mac 唤醒</span>
+            <strong data-qw-out="wake_time">--:--</strong>
+          </div>
+          <div class="metric">
+            <span><svg class="icon" aria-hidden="true"><use href="#i-sun"/></svg>预热激活</span>
+            <strong data-qw-out="trigger_time">--:--</strong>
+          </div>
+          <div class="metric">
+            <span><svg class="icon" aria-hidden="true"><use href="#i-work"/></svg>起床开工</span>
+            <strong data-qw-out="work_start">--:--</strong>
+          </div>
+          <div class="metric">
+            <span><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>第二轮刷新</span>
+            <strong data-qw-out="refresh_target">--:--</strong>
+          </div>
+        </div>
+      </div>
+      <figure class="timeline" aria-label="全天额度窗口分布">
+        <div class="rail" data-qw-timeline-track></div>
+        <div class="ticks" aria-hidden="true"></div>
+        <div class="axis" aria-hidden="true">
+          <span>00:00</span><span>03:00</span><span>06:00</span><span>09:00</span><span>12:00</span>
+          <span>15:00</span><span>18:00</span><span>21:00</span><span>24:00</span>
+        </div>
+        <figcaption>
+          <p class="summary" role="status"><svg class="icon" aria-hidden="true"><use href="#i-bolt"/></svg><span data-qw-out="round1_summary">正在计算首轮可用时间…</span></p>
+          <div class="legend">
+            <span>第一轮预热</span>
+            <span>首轮可用</span>
+            <span>第二轮至 <b data-qw-out="round2_end">--:--</b></span>
+          </div>
+        </figcaption>
+      </figure>
+      <div class="warnings" data-qw-warnings data-empty="true" role="alert"></div>
+    </section>
+
+    <div class="pair">
+      <section class="card routine" id="routine" aria-labelledby="routine-title">
+        <div class="card-head">
+          <h2 id="routine-title"><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg>作息与预热</h2>
+          <small>配置文件<span data-qw-out="config_state">读取中…</span></small>
+        </div>
+        <div class="tabs" role="group" aria-label="预热时间计算方式">
+          <button type="button" data-qw-mode="buffer" data-active="true">按首轮缓冲</button>
+          <button type="button" data-qw-mode="refresh" data-active="false">按刷新时间</button>
+          <button type="button" data-qw-mode="trigger" data-active="false">手动预热</button>
+        </div>
+        <div class="fields">
+          <label>开工时间
+            <input type="time" data-qw-input="work_start" value="11:00">
+          </label>
+          <label data-qw-mode-panel="buffer">首轮缓冲
+            <span class="unit"><input type="number" min="10" max="295" step="5" data-qw-input="buffer_minutes" value="60"><span>分钟</span></span>
+          </label>
+          <label data-qw-mode-panel="refresh" hidden>期望刷新时间
+            <input type="time" data-qw-input="refresh_at" value="12:00">
+          </label>
+          <label data-qw-mode-panel="trigger" hidden>预热时间
+            <input type="time" data-qw-input="trigger_at" value="07:02">
+          </label>
+          <label>额度窗口
+            <span class="unit"><input type="number" min="1" max="24" step="0.5" data-qw-input="window_hours" value="5"><span>小时</span></span>
+          </label>
+        </div>
+        <div class="days-label">
+          <span>生效日期</span>
+          <div class="presets" role="group" aria-label="日期预设">
+            <button type="button" data-qw-day-preset="daily">每天</button>
+            <button type="button" data-qw-day-preset="weekdays">工作日</button>
+            <button type="button" data-qw-day-preset="weekends">周末</button>
+          </div>
+        </div>
+        <div class="days" role="group" aria-label="每周生效日期">
+          <button type="button" data-qw-day="1">周一</button>
+          <button type="button" data-qw-day="2">周二</button>
+          <button type="button" data-qw-day="3">周三</button>
+          <button type="button" data-qw-day="4">周四</button>
+          <button type="button" data-qw-day="5">周五</button>
+          <button type="button" data-qw-day="6">周六</button>
+          <button type="button" data-qw-day="0">周日</button>
+        </div>
+        <details class="advanced">
+          <summary><svg class="icon" aria-hidden="true"><use href="#i-tune"/></svg>高级设置<svg class="icon chevron" aria-hidden="true"><use href="#i-down"/></svg></summary>
+          <div class="fields">
+            <label>安全偏移
+              <span class="unit"><input type="number" min="0" max="30" data-qw-input="safety_offset_minutes" value="2"><span>分钟</span></span>
+            </label>
+            <label>提前唤醒 Mac
+              <span class="unit"><input type="number" min="0" max="30" data-qw-input="wake_lead_minutes" value="2"><span>分钟</span></span>
+            </label>
+            <label>等待联网
+              <span class="unit"><input type="number" min="0" max="180" data-qw-input="wait_network_seconds" value="45"><span>秒</span></span>
+            </label>
+            <label>防重复触发间隔
+              <span class="unit"><input type="number" min="0" max="240" data-qw-input="debounce_minutes" value="15"><span>分钟</span></span>
+            </label>
+            <label>时区（IANA）
+              <input type="text" data-qw-input="timezone" value="Asia/Shanghai" spellcheck="false">
+            </label>
+          </div>
+          <p class="note">安全偏移会顺延预热和刷新时间。手动指定预热时间时不加偏移。</p>
+        </details>
+      </section>
+
+      <section class="card providers" aria-labelledby="platform-title">
+        <div class="card-head">
+          <h2 id="platform-title"><svg class="icon" aria-hidden="true"><use href="#i-layers"/></svg>预热平台</h2>
+          <div class="cli-badges" role="group" aria-label="命令行工具检测结果">
+            <span data-qw-cli-badge="agy">agy</span>
+            <span data-qw-cli-badge="claude">claude</span>
+            <span data-qw-cli-badge="codex">codex</span>
+          </div>
+        </div>
+        <datalist id="qw-models-gemini"></datalist>
+        <datalist id="qw-models-3p"></datalist>
+
+        <article class="provider" data-qw-provider="agy-gemini" data-enabled="true">
+          <details>
+            <summary>
+              <svg class="platform-icon" viewBox="0 0 36 36" aria-hidden="true">
+                <defs><linearGradient id="spark" x1=".1" y1="1" x2=".86" y2=".2"><stop stop-color="#a45bea"/><stop offset=".46" stop-color="#446dff"/><stop offset="1" stop-color="#32c5f3"/></linearGradient></defs>
+                  <path fill="url(#spark)" d="M18 0C20.5 12 24 15.5 36 18 24 20.5 20.5 24 18 36 15.5 24 12 20.5 0 18 12 15.5 15.5 12 18 0Z"/>
+              </svg>
+              <span class="identity">
+                <span class="name">Antigravity <span>Gemini 池</span></span>
+                <span class="model-preview">读取模型…</span>
+                <span class="missing">未检测到 CLI</span>
+              </span>
+              <svg class="icon chevron" aria-hidden="true"><use href="#i-down"/></svg>
+            </summary>
+            <div class="options">
+              <div class="fields">
+                <label>轻量模型
+                  <input type="text" list="qw-models-gemini" data-qw-field="model" placeholder="gemini-4-carbon-low" spellcheck="false">
+                </label>
+                <label>推理强度
+                  <select data-qw-field="effort">
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                  </select>
+                </label>
+              </div>
+              <div class="checks">
+                <label><input type="checkbox" data-qw-field="skip_if_active" checked>窗口活跃时跳过</label>
+                <label><input type="checkbox" data-qw-field="verify_after" checked>预热后核对刷新时间</label>
+              </div>
+              <code data-qw-provider-bin>正在检测 CLI…</code>
+            </div>
+          </details>
+          <label class="switch">
+            <input type="checkbox" role="switch" aria-label="启用 Antigravity Gemini 池" data-qw-field="enabled" checked>
+          </label>
+        </article>
+
+        <article class="provider" data-qw-provider="agy-3p" data-enabled="false">
+          <details>
+            <summary>
+              <svg class="platform-icon" viewBox="0 0 36 36" aria-hidden="true">
+                <defs><linearGradient id="orbit" x1="0" y1=".9" x2=".95" y2=".7"><stop stop-color="#4888ff"/><stop offset=".28" stop-color="#574def"/><stop offset=".5" stop-color="#b441ee"/><stop offset=".75" stop-color="#ee516b"/><stop offset="1" stop-color="#ff9c36"/></linearGradient></defs>
+                  <path fill="url(#orbit)" d="M1 28Q7 13 12 7Q18-1 24 7Q29 14 35 28C36 31 33 33 30 30L21 21Q18 18 15 21L6 30C3 33 0 31 1 28Z"/>
+              </svg>
+              <span class="identity">
+                <span class="name">Antigravity <span>Claude / GPT 池</span></span>
+                <span class="model-preview">读取模型…</span>
+                <span class="missing">未检测到 CLI</span>
+              </span>
+              <svg class="icon chevron" aria-hidden="true"><use href="#i-down"/></svg>
+            </summary>
+            <div class="options">
+              <div class="fields">
+                <label>轻量模型（必填）
+                  <input type="text" list="qw-models-3p" data-qw-field="model" placeholder="claude-sonnet-5-5-low" spellcheck="false">
+                </label>
+                <label>推理强度
+                  <select data-qw-field="effort">
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                  </select>
+                </label>
+              </div>
+              <div class="checks">
+                <label><input type="checkbox" data-qw-field="skip_if_active" checked>窗口活跃时跳过</label>
+                <label><input type="checkbox" data-qw-field="verify_after" checked>预热后核对刷新时间</label>
+              </div>
+              <code data-qw-provider-bin>正在检测 CLI…</code>
+            </div>
+          </details>
+          <label class="switch">
+            <input type="checkbox" role="switch" aria-label="启用 Antigravity Claude / GPT 池" data-qw-field="enabled">
+          </label>
+        </article>
+
+        <article class="provider" data-qw-provider="claude" data-enabled="true">
+          <details>
+            <summary>
+              <svg class="platform-icon" viewBox="0 0 36 36" aria-hidden="true">
+                <path stroke="#da7551" stroke-width="3.4" stroke-linecap="round" d="M18 3v9m7.7-7L21 12.8m10-2.7-7.8 4.8M34 18l-10 .3m7.5 7.5-8.2-4.6M25.8 32 21 23.4M18 33l-.2-9M10.7 31l4.4-7.8M4 26l8.7-5.2M2 18l10-.3M4.5 10l8.2 4.8M10 4l5 8.5"/>
+              </svg>
+              <span class="identity">
+                <span class="name">Claude Code</span>
+                <span class="model-preview">读取模型…</span>
+                <span class="missing">未检测到 CLI</span>
+              </span>
+              <svg class="icon chevron" aria-hidden="true"><use href="#i-down"/></svg>
+            </summary>
+            <div class="options">
+              <div class="fields">
+                <label>轻量模型
+                  <input type="text" data-qw-field="model" placeholder="haiku" spellcheck="false">
+                </label>
+                <label>推理强度
+                  <select data-qw-field="effort">
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                  </select>
+                </label>
+              </div>
+              <code data-qw-provider-bin>正在检测 CLI…</code>
+            </div>
+          </details>
+          <label class="switch">
+            <input type="checkbox" role="switch" aria-label="启用 Claude Code" data-qw-field="enabled" checked>
+          </label>
+        </article>
+
+        <article class="provider" data-qw-provider="codex" data-enabled="true">
+          <details>
+            <summary>
+              <svg class="platform-icon" viewBox="0 0 36 36" aria-hidden="true">
+                <defs><linearGradient id="shell" x2="0" y2="1"><stop stop-color="#52b6ff"/><stop offset="1" stop-color="#3262ed"/></linearGradient></defs>
+                  <rect x="1" y="1" width="34" height="34" rx="10" fill="url(#shell)"/>
+                  <path stroke="white" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" fill="none" d="m9 12 6 6-6 6m10-1h8"/>
+              </svg>
+              <span class="identity">
+                <span class="name">OpenAI Codex</span>
+                <span class="model-preview">读取模型…</span>
+                <span class="missing">未检测到 CLI</span>
+              </span>
+              <svg class="icon chevron" aria-hidden="true"><use href="#i-down"/></svg>
+            </summary>
+            <div class="options">
+              <div class="fields">
+                <label>模型（可留空）
+                  <input type="text" data-qw-field="model" placeholder="跟随默认模型" spellcheck="false">
+                </label>
+                <label>推理强度
+                  <select data-qw-field="effort">
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                  </select>
+                </label>
+              </div>
+              <code data-qw-provider-bin>正在检测 CLI…</code>
+            </div>
+          </details>
+          <label class="switch">
+            <input type="checkbox" role="switch" aria-label="启用 OpenAI Codex" data-qw-field="enabled" checked>
+          </label>
+        </article>
+      </section>
+    </div>
+
+    <section class="card quota" aria-labelledby="quota-title">
+      <div class="card-head">
+        <h2 id="quota-title"><svg class="icon" aria-hidden="true"><use href="#i-quota"/></svg>实时额度</h2>
+        <button type="button" class="btn" data-qw-action="refresh-quota"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新额度</button>
+      </div>
+      <div class="subhead">
+        <h3>Antigravity · 5 小时与每周额度</h3>
+        <small data-qw-out="quota_checked_at"></small>
+      </div>
+      <div class="loading" role="status" data-qw-quota-loading>正在读取 Antigravity 额度…</div>
+      <div class="quota-list" data-qw-quota-list></div>
+      <div class="run-bar">
+        <div>
+          <h3>验证预热</h3>
+          <p class="note">运行前自动保存配置。干跑只预览命令，实测会向已启用的平台发送请求。</p>
+        </div>
+        <div class="actions">
+          <button type="button" class="btn" data-qw-action="dry-run"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg>干跑验证</button>
+          <button type="button" class="btn primary" data-qw-action="real-run"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg>实测预热</button>
+        </div>
+      </div>
+      <label class="force"><input type="checkbox" data-qw-input="force_run">强制执行，忽略活跃窗口和防重复间隔</label>
+      <div class="run-results" data-qw-run-results data-empty="true" aria-live="polite"></div>
+    </section>
+
+    <div class="pair">
+      <section class="card schedule" id="schedule" aria-labelledby="schedule-title">
+        <div class="card-head">
+          <h2 id="schedule-title"><svg class="icon" aria-hidden="true"><use href="#i-calendar"/></svg>定时任务</h2>
+          <small data-qw-out="launchd_status">—</small>
+        </div>
+        <div class="tabs" role="group" aria-label="调度后端">
+          <button type="button" data-qw-backend-tab="launchd">launchd</button>
+          <button type="button" data-qw-backend-tab="antigravity-sidecar">Antigravity Automation</button>
+          <button type="button" data-qw-backend-tab="cron">cron</button>
+        </div>
+        <p class="note">计划预热 · <span data-qw-out="trigger_days_human">—</span> <b data-qw-out="trigger_time">--:--</b> · 窗口 <span data-qw-out="window_hours">—</span></p>
+        <p class="note">修改后请先点「保存配置」更新预览，再复制内容。</p>
+        <div class="terminal">
+          <div class="code-header">
+            <code data-qw-out="schedule_target_path">—</code>
+            <button type="button" class="copy" data-qw-action="copy-schedule" aria-label="复制定时任务配置"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>复制</button>
+          </div>
+          <pre tabindex="0" aria-label="定时任务配置预览" data-qw-schedule-code></pre>
+        </div>
+        <p class="note" data-qw-schedule-note hidden></p>
+        <p class="note">安装任务时会自动保存当前修改。</p>
+        <div class="actions">
+          <button type="button" class="btn primary" data-qw-action="install-schedule">安装定时任务</button>
+          <button type="button" class="btn danger" data-qw-action="uninstall-schedule">卸载 launchd</button>
+        </div>
+      </section>
+
+      <section class="card wake" aria-labelledby="power-title">
+        <div class="card-head">
+          <h2 id="power-title"><svg class="icon" aria-hidden="true"><use href="#i-moon"/></svg>Mac 定时唤醒</h2>
+          <small data-qw-out="power_status">—</small>
+        </div>
+        <h3>建议唤醒 · <span data-qw-out="wake_days_human">—</span> <span data-qw-out="wake_time">--:--</span></h3>
+        <p class="note">复制所需的 <code>pmset</code> 命令，在 Mac 终端中执行。设置前请检查已有计划，以免覆盖。</p>
+        <details class="existing">
+          <summary>当前系统唤醒计划<svg class="icon chevron" aria-hidden="true"><use href="#i-down"/></svg></summary>
+          <pre tabindex="0" data-qw-out="existing_pmset">—</pre>
+        </details>
+        <div class="command">
+          <div class="code-header">
+            <span>定时唤醒</span>
+            <button type="button" class="copy" aria-label="复制定时唤醒命令" data-qw-copy="pmset_enable"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>复制</button>
+          </div>
+          <code data-qw-cmd="pmset_enable"></code>
+        </div>
+        <div class="command">
+          <div class="code-header">
+            <span>定时唤醒或开机</span>
+            <button type="button" class="copy" aria-label="复制定时唤醒或开机命令" data-qw-copy="pmset_wakeorpoweron"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>复制</button>
+          </div>
+          <code data-qw-cmd="pmset_wakeorpoweron"></code>
+        </div>
+        <div class="command">
+          <div class="code-header">
+            <span>取消重复计划</span>
+            <button type="button" class="copy" aria-label="复制取消重复计划命令" data-qw-copy="pmset_cancel"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg>复制</button>
+          </div>
+          <code data-qw-cmd="pmset_cancel"></code>
+        </div>
+      </section>
+    </div>
+
+    <section class="card history" aria-labelledby="history-title">
+      <div class="card-head">
+        <h2 id="history-title"><svg class="icon" aria-hidden="true"><use href="#i-history"/></svg>预热日志</h2>
+      </div>
+      <div class="history-list" role="region" aria-labelledby="history-title" tabindex="0" data-qw-history-list data-empty="true"></div>
+    </section>
+  </main>
+  <footer class="qw-shell">
+    <span><span data-qw-out="env_os">—</span><span class="footer-zone"> · <span data-qw-out="env_tz">—</span></span></span>
+    <code data-qw-out="config_path">—</code>
+  </footer>
+  <div class="toast-stack" data-qw-toast-stack aria-live="polite"></div>
+
+  <script>
+    // Only the callouts move. The timeline and pin positions belong to app.js.
+    (() => {
+      const rail = document.querySelector(".rail");
+      const work = document.querySelector('.metric [data-qw-out="work_start"]');
+
+      function positionLabels() {
+        const width = rail.clientWidth;
+        const pins = [...rail.querySelectorAll(".qw-pin")].map(pin => ({
+          pin, x: pin.offsetLeft, w: pin.querySelector(".qw-pin-label").offsetWidth
+        })).sort((a, b) => a.x - b.x);
+        if (!width || !pins.length) return;
+
+        // Reserve space on both sides, then sweep back from the end of the day.
+        const gap = width < 350 ? 6 : 19;
+        // Share displacement between adjacent labels before resolving edge cases.
+        for (let i = 1; i < pins.length; i++) {
+          const a = pins[i - 1], b = pins[i];
+          const overlap = (a.w + b.w) / 2 + gap - (b.x - a.x);
+          if (overlap > 0) {
+            a.shift = (a.shift || 0) - overlap / 2;
+            b.shift = overlap / 2;
+          }
+        }
+        let end = 0;
+        for (const p of pins) {
+          p.left = Math.max(end, p.x + (p.shift || 0) - p.w / 2);
+          end = p.left + p.w + gap;
+        }
+        end = width;
+        for (const p of pins.reverse()) {
+          p.left = Math.min(end - p.w, p.left);
+          end = p.left - gap;
+          p.pin.style.setProperty("--dx", (p.left + p.w / 2 - p.x) + "px");
+        }
+      }
+
+      window.addEventListener("qw:plan-updated", ({ detail: { plan, timeline } }) => {
+        rail.classList.toggle("split", timeline?.window_minutes > 720);
+        work.classList.toggle("unset", !plan.work_start);
+        positionLabels();
+      });
+      new ResizeObserver(positionLabels).observe(rail);
+
+      // Mirror the selected model in the collapsed native disclosure.
+      for (const card of document.querySelectorAll(".provider")) {
+        const input = card.querySelector('[data-qw-field="model"]');
+        const preview = card.querySelector(".model-preview");
+        const update = () => {
+          preview.textContent = input.value.trim() ||
+            (card.dataset.qwProvider === "agy-3p" ? "请选择模型" : "跟随默认模型");
+        };
+        window.addEventListener("qw:bootstrapped", update);
+        input.addEventListener("input", update);
+      }
+    })();
+  </script>
+</body>
+</html>

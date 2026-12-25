@@ -50,7 +50,10 @@
 - 24 小时时间轴容器：`data-qw-timeline-track`
   - `app.js` 会在里面生成 `.qw-seg`（`qw-seg--round1` / `qw-seg--overlap` / `qw-seg--round2`，带 CSS 变量 `--start` 和 `--width`）以及 `.qw-pin`（`qw-pin--trigger` / `qw-pin--work` / `qw-pin--refresh`，带 `--pos`）
 - 告警列表：`data-qw-warnings`（无告警时 `data-empty="true"`，每条为 `.qw-warning-item`）
-- 实时额度：`data-qw-quota-loading`、`data-qw-quota-list`（生成 `.qw-quota-card[data-bucket-id][data-active]` 带 `--pct`、`.qw-quota-bar-fill`、`.qw-quota-countdown`）
+- `data-qw-lang-switch` / `data-qw-lang="en"|"zh"`：顶栏左上角中英双语切换键（默认英文，`localStorage` 记忆并触发 `qw:lang-changed` 事件）
+- 丝滑滚轮选择器：`data-qw-wheel="time"|"buffer"` + `data-qw-target="<input_name>"`（底层同步至 `<input type="hidden" data-qw-input="...">`）
+- 动态晨曦 Hero：`.hero[data-sky-phase="night|dawn|day|dusk"]`（随 `qw:plan-updated` 更新 CSS 变量 `--sun-x`、`--sun-y`、`--sun-op`、`--stars-op`、`--night-op`、`--day-op`、`--dusk-op`、`--birds-op`）
+- 实时额度：`data-qw-quota-loading`、`data-qw-quota-list`（生成 `.qw-quota-card[data-bucket-id][data-source][data-precision][data-active]` 带 `--pct`、`.qw-quota-tag[data-precision="live|snapshot|estimated"]`、`.qw-quota-bar-fill`、`.qw-quota-countdown`）
 - 干跑/实测结果：`data-qw-run-results`（生成 `.qw-result-item[data-status]` + `.qw-status-pill[data-status]`）
 - 历史记录：`data-qw-history-list`（生成 `.qw-history-row[data-status]`）
 - 定时配置预览：`data-qw-backend-tab="launchd"|"antigravity-sidecar"|"cron"`、`data-qw-schedule-code`、`data-qw-schedule-note`

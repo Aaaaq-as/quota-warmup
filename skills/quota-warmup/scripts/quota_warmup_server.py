@@ -484,43 +484,91 @@ class WarmupAppState:
                 return self._quota_cache[1]
 
         env = qw.build_augmented_env()
+        now_utc = qw.datetime.now(qw.timezone.utc)
+        buckets: List[Dict[str, Any]] = []
+        sources: Dict[str, Dict[str, Any]] = {}
+
+        def append_bucket(b: qw.QuotaBucketStatus) -> None:
+            reset_dt = qw.parse_iso_utc(b.reset_time_iso or "") if b.reset_time_iso else None
+            obs_dt = qw.parse_iso_utc(b.observed_time_iso or "") if b.observed_time_iso else None
+            remaining_sec = (
+                max(0, int((reset_dt - now_utc).total_seconds()))
+                if (reset_dt and b.active)
+                else None
+            )
+            rem_pct = (
+                round(b.remaining_fraction * 100.0, 1)
+                if b.remaining_fraction is not None
+                else None
+            )
+            buckets.append(
+                {
+                    "id": b.bucket_id,
+                    "source": b.source,
+                    "kind": b.kind,
+                    "precision": b.precision,
+                    "group_name": b.group_name,
+                    "remaining_pct": rem_pct,
+                    "active": b.active,
+                    "reset_time_utc": b.reset_time_iso,
+                    "reset_time_local": qw.format_local_dt(reset_dt) if reset_dt else None,
+                    "observed_at_local": qw.format_local_dt(obs_dt) if obs_dt else None,
+                    "remaining_seconds": remaining_sec,
+                    "description": b.description,
+                }
+            )
+
+        # 1. Antigravity official live usage probe
         agy_bin = qw.resolve_binary("agy", env)
         if not agy_bin:
-            payload = {"available": False, "error": "未检测到 agy CLI", "buckets": []}
+            sources["agy"] = {"available": False, "error": "agy CLI not detected"}
         else:
             usage_map, err = qw.fetch_agy_usage(agy_bin, env)
             if usage_map is None:
-                payload = {"available": False, "error": err or "探测失败", "buckets": []}
+                sources["agy"] = {"available": False, "error": err or "probe failed"}
             else:
-                buckets: List[Dict[str, Any]] = []
+                sources["agy"] = {"available": True}
                 seen = set()
                 for key in ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"):
                     if key in usage_map and usage_map[key].bucket_id not in seen:
-                        b = usage_map[key]
-                        seen.add(b.bucket_id)
-                        reset_dt = qw.parse_iso_utc(b.reset_time_iso or "") if b.reset_time_iso else None
-                        remaining_sec = (
-                            max(0, int((reset_dt - qw.datetime.now(qw.timezone.utc)).total_seconds()))
-                            if (reset_dt and b.active)
-                            else None
-                        )
-                        buckets.append(
-                            {
-                                "id": b.bucket_id,
-                                "group_name": b.group_name,
-                                "remaining_pct": round(b.remaining_fraction * 100.0, 1),
-                                "active": b.active,
-                                "reset_time_utc": b.reset_time_iso,
-                                "reset_time_local": qw.format_local_dt(reset_dt) if reset_dt else None,
-                                "remaining_seconds": remaining_sec,
-                                "description": b.description,
-                            }
-                        )
-                payload = {
-                    "available": True,
-                    "checked_at_local": qw.format_local_dt(qw.datetime.now(qw.timezone.utc)),
-                    "buckets": buckets,
-                }
+                        seen.add(usage_map[key].bucket_id)
+                        append_bucket(usage_map[key])
+
+        # 2. Codex passive local rate_limits snapshot (zero network, zero tokens)
+        codex_buckets, codex_err = qw.fetch_codex_local_quota(now_utc=now_utc)
+        if codex_buckets:
+            sources["codex"] = {"available": True, "precision": "snapshot"}
+            for b in codex_buckets:
+                append_bucket(b)
+        else:
+            sources["codex"] = {"available": False, "error": codex_err or "unavailable"}
+
+        # 3. Claude Code local activity window estimator (honest, no fabricated %)
+        win_hours = 5.0
+        if self.config_path.exists():
+            try:
+                win_hours = float(qw.load_config(self.config_path).get("schedule", {}).get("window_hours", 5.0))
+            except Exception:
+                win_hours = 5.0
+        claude_buckets, claude_err = qw.fetch_claude_local_quota(
+            history_path=self.history_path,
+            window_hours=win_hours,
+            now_utc=now_utc,
+        )
+        if claude_buckets:
+            sources["claude"] = {"available": True, "precision": "estimated"}
+            for b in claude_buckets:
+                append_bucket(b)
+        else:
+            sources["claude"] = {"available": False, "error": claude_err or "unavailable"}
+
+        payload = {
+            "available": len(buckets) > 0,
+            "checked_at_local": qw.format_local_dt(now_utc),
+            "sources": sources,
+            "buckets": buckets,
+            "error": None if buckets else "No supported AI CLI quota source detected",
+        }
 
         with self._lock:
             self._quota_cache = (time.monotonic(), payload)

@@ -1,14 +1,16 @@
 ---
 name: quota-warmup
 description: >-
-  Launch a local interactive Web UI or CLI workflow to schedule minimal-token
-  pre-warming pings that start 5-hour AI quota windows early (Antigravity,
-  Claude Code, Codex, or custom CLIs), so the quota resets right after the user's
-  first work block with zero idle wait. Use when the user asks to open the quota
-  warmup page/UI, pre-warm or activate AI 5-hour quota, set a wake-up/quota
-  activation time, align rolling 5-hour limits with their work schedule, configure
-  macOS pmset sleep wake, or check/uninstall their quota warmup schedule.
-  适用于打开额度预热可视化控制页面、设置 AI 5 小时额度提前激活/错峰预热、按起床开工时间反推激活时刻、查看额度预热日志与实时窗口状态，或配置 macOS 睡眠定时唤醒。
+  Launch a bilingual local interactive Web UI (English default, top-left EN/ZH
+  toggle) or CLI workflow to schedule minimal-token pre-warming pings that start
+  5-hour AI quota windows early (Antigravity, Claude Code, Codex, or custom
+  CLIs), with live/local quota visibility (Antigravity live API, Codex local
+  rate_limits snapshot, Claude Code local activity estimate). Use when the user
+  asks to open the quota warmup page/UI, pre-warm or activate AI 5-hour quota,
+  set a wake-up/quota activation time, align rolling 5-hour limits with their
+  work schedule, configure macOS pmset sleep wake, or check/uninstall their
+  quota warmup schedule.
+  适用于打开额度预热可视化控制页面、设置 AI 5 小时额度提前激活/错峰预热、查看 Antigravity/Codex/Claude 额度与预热日志、或配置 macOS 睡眠定时唤醒。
 ---
 
 # Quota Warmup (AI 额度错峰预热)

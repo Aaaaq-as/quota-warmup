@@ -297,5 +297,95 @@ class TestSchedulersAndParsers(unittest.TestCase):
         self.assertEqual(x_parsed["usage"]["output_tokens"], 3)
 
 
+class TestCodexAndClaudeLocalQuota(unittest.TestCase):
+    def test_parse_codex_rate_limits_active_and_expired(self) -> None:
+        now = datetime(2026, 12, 25, 14, 0, 0, tzinfo=timezone.utc)
+        future_reset = int((now + timedelta(hours=3)).timestamp())
+        past_reset = int((now - timedelta(hours=1)).timestamp())
+
+        active_buckets = qw.parse_codex_rate_limits(
+            {
+                "plan_type": "plus",
+                "primary": {"used_percent": 35.0, "window_minutes": 300, "resets_at": future_reset},
+                "secondary": {"used_percent": 84.0, "window_minutes": 10080, "resets_at": future_reset + 86400},
+            },
+            observed_iso="2026-12-25T13:55:00Z",
+            now_utc=now,
+        )
+        self.assertEqual(len(active_buckets), 2)
+        self.assertEqual(active_buckets[0].source, "codex")
+        self.assertEqual(active_buckets[0].precision, "snapshot")
+        self.assertTrue(active_buckets[0].active)
+        self.assertAlmostEqual(active_buckets[0].remaining_fraction or 0.0, 0.65, places=3)
+        self.assertAlmostEqual(active_buckets[1].remaining_fraction or 0.0, 0.16, places=3)
+
+        expired_buckets = qw.parse_codex_rate_limits(
+            {
+                "primary": {"used_percent": 90.0, "window_minutes": 300, "resets_at": past_reset},
+            },
+            now_utc=now,
+        )
+        self.assertFalse(expired_buckets[0].active)
+        self.assertEqual(expired_buckets[0].remaining_fraction, 1.0)
+
+    def test_fetch_codex_local_quota_reads_latest_session(self) -> None:
+        now = datetime(2026, 12, 25, 14, 0, 0, tzinfo=timezone.utc)
+        reset_ts = int((now + timedelta(hours=2)).timestamp())
+        with tempfile.TemporaryDirectory() as tmp:
+            sess_dir = Path(tmp) / "sessions" / "2026" / "12" / "25"
+            sess_dir.mkdir(parents=True)
+            log_file = sess_dir / "rollout-1.jsonl"
+            log_file.write_text(
+                json.dumps(
+                    {
+                        "timestamp": "2026-12-25T13:50:00Z",
+                        "payload": {
+                            "rate_limits": {
+                                "limit_id": "codex",
+                                "plan_type": "plus",
+                                "primary": {"used_percent": 20.0, "window_minutes": 300, "resets_at": reset_ts},
+                            }
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            buckets, err = qw.fetch_codex_local_quota(codex_home=Path(tmp), now_utc=now)
+            self.assertIsNone(err)
+            self.assertEqual(len(buckets), 1)
+            self.assertAlmostEqual(buckets[0].remaining_fraction or 0.0, 0.80, places=3)
+
+    def test_fetch_claude_local_quota_estimates_without_fake_percent(self) -> None:
+        now = datetime(2026, 12, 25, 14, 0, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "projects" / "demo"
+            proj.mkdir(parents=True)
+            log_file = proj / "session.jsonl"
+            t1 = (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+            t2 = (now - timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+            log_file.write_text(
+                json.dumps({"timestamp": t1}) + "\n" + json.dumps({"timestamp": t2}) + "\n",
+                encoding="utf-8",
+            )
+            hist = Path(tmp) / "history.jsonl"
+            buckets, err = qw.fetch_claude_local_quota(
+                claude_home=Path(tmp),
+                history_path=hist,
+                window_hours=5.0,
+                now_utc=now,
+            )
+            self.assertIsNone(err)
+            self.assertEqual(len(buckets), 1)
+            self.assertEqual(buckets[0].source, "claude")
+            self.assertEqual(buckets[0].precision, "estimated")
+            self.assertIsNone(buckets[0].remaining_fraction)
+            self.assertTrue(buckets[0].active)
+            # Estimated reset = cluster start (now - 2h) + 5h = now + 3h
+            reset_dt = qw.parse_iso_utc(buckets[0].reset_time_iso or "")
+            self.assertIsNotNone(reset_dt)
+            self.assertAlmostEqual((reset_dt - now).total_seconds(), 3 * 3600, delta=5)
+
+
 if __name__ == "__main__":
     unittest.main()

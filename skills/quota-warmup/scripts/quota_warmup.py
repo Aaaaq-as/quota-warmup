@@ -463,10 +463,14 @@ def wait_for_network(
 class QuotaBucketStatus:
     bucket_id: str
     group_name: str
-    remaining_fraction: float
+    remaining_fraction: Optional[float]
     reset_time_iso: Optional[str]
     active: bool
     description: str = ""
+    source: str = "agy"  # 'agy' | 'codex' | 'claude'
+    kind: str = "5h"  # '5h' | 'weekly'
+    precision: str = "live"  # 'live' | 'snapshot' | 'estimated'
+    observed_time_iso: Optional[str] = None
 
 
 def parse_agy_usage_json(raw_json: str, now_utc: Optional[datetime] = None) -> Dict[str, QuotaBucketStatus]:
@@ -492,6 +496,9 @@ def parse_agy_usage_json(raw_json: str, now_utc: Optional[datetime] = None) -> D
                 reset_time_iso=reset_iso,
                 active=is_active,
                 description=desc,
+                source="agy",
+                kind="weekly" if "week" in (bid + window).lower() else "5h",
+                precision="live",
             )
             if bid:
                 result[bid] = status
@@ -532,6 +539,278 @@ def fetch_agy_usage(
         return parse_agy_usage_json(proc.stdout), None
     except (ValueError, KeyError, TypeError) as exc:
         return None, f"解析 agy usage JSON 失败: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# Codex Local Rate-Limit Snapshot Probe & Claude Code Local Activity Probe
+# ---------------------------------------------------------------------------
+
+
+def _read_tail_lines(path: Path, max_bytes: int = 262144) -> List[str]:
+    """Read up to max_bytes from the end of a text file safely."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            chunk = fh.read()
+        text = chunk.decode("utf-8", errors="ignore")
+        lines = text.splitlines()
+        return lines[1:] if size > max_bytes and len(lines) > 1 else lines
+    except OSError:
+        return []
+
+
+def parse_codex_rate_limits(
+    rate_limits: Dict[str, Any],
+    *,
+    observed_iso: Optional[str] = None,
+    now_utc: Optional[datetime] = None,
+) -> List[QuotaBucketStatus]:
+    """Convert Codex `rate_limits` payload into 5h and weekly QuotaBucketStatus entries."""
+    now = now_utc or datetime.now(timezone.utc)
+    buckets: List[QuotaBucketStatus] = []
+    plan_type = str(rate_limits.get("plan_type") or "").strip()
+    label = f"OpenAI Codex ({plan_type})" if plan_type else "OpenAI Codex"
+
+    for slot, default_kind, bid in (
+        ("primary", "5h", "codex-5h"),
+        ("secondary", "weekly", "codex-weekly"),
+    ):
+        entry = rate_limits.get(slot)
+        if not isinstance(entry, dict):
+            continue
+        used_raw = entry.get("used_percent")
+        resets_raw = entry.get("resets_at")
+        win_min = entry.get("window_minutes")
+        if used_raw is None:
+            continue
+        try:
+            used_pct = float(used_raw)
+        except (TypeError, ValueError):
+            continue
+
+        reset_dt: Optional[datetime] = None
+        if isinstance(resets_raw, (int, float)) and resets_raw > 0:
+            reset_dt = datetime.fromtimestamp(float(resets_raw), tz=timezone.utc)
+        elif isinstance(resets_raw, str):
+            reset_dt = parse_iso_utc(resets_raw)
+
+        kind = default_kind
+        if isinstance(win_min, (int, float)):
+            kind = "weekly" if win_min >= 1440 else "5h"
+
+        if reset_dt is not None and reset_dt > now:
+            rem_frac = max(0.0, min(1.0, (100.0 - used_pct) / 100.0))
+            active = True
+            reset_iso = reset_dt.isoformat().replace("+00:00", "Z")
+        else:
+            # Past reset time: window has already rolled over to 100% idle
+            rem_frac = 1.0
+            active = False
+            reset_iso = None
+
+        buckets.append(
+            QuotaBucketStatus(
+                bucket_id=bid,
+                group_name=label,
+                remaining_fraction=rem_frac,
+                reset_time_iso=reset_iso,
+                active=active,
+                description=f"Local Codex session snapshot ({slot})",
+                source="codex",
+                kind=kind,
+                precision="snapshot",
+                observed_time_iso=observed_iso,
+            )
+        )
+    return buckets
+
+
+def fetch_codex_local_quota(
+    codex_home: Optional[Path] = None,
+    now_utc: Optional[datetime] = None,
+) -> Tuple[List[QuotaBucketStatus], Optional[str]]:
+    """
+    Read the latest passive `rate_limits` snapshot written by Codex CLI under
+    `$CODEX_HOME/sessions/`. Zero network calls, zero tokens, zero auth reads.
+    """
+    now = now_utc or datetime.now(timezone.utc)
+    base = codex_home or Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
+    sessions_dir = base / "sessions"
+    if not sessions_dir.is_dir():
+        return [], "No local Codex sessions found"
+
+    jsonl_files: List[Tuple[float, Path]] = []
+    for root, _, names in os.walk(sessions_dir):
+        for name in names:
+            if name.endswith(".jsonl"):
+                p = Path(root) / name
+                try:
+                    jsonl_files.append((p.stat().st_mtime, p))
+                except OSError:
+                    continue
+
+    if not jsonl_files:
+        return [], "No Codex session logs yet"
+
+    jsonl_files.sort(key=lambda item: item[0], reverse=True)
+
+    best_ts: Optional[datetime] = None
+    best_iso: Optional[str] = None
+    best_rl: Optional[Dict[str, Any]] = None
+
+    for mtime, fpath in jsonl_files[:10]:
+        lines = _read_tail_lines(fpath)
+        file_rl: Optional[Dict[str, Any]] = None
+        file_iso: Optional[str] = None
+        for line in reversed(lines):
+            if "rate_limits" not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            payload = obj.get("payload")
+            rl = payload.get("rate_limits") if isinstance(payload, dict) else None
+            if not isinstance(rl, dict):
+                rl = obj.get("rate_limits") if isinstance(obj.get("rate_limits"), dict) else None
+            if not isinstance(rl, dict) or not rl.get("primary"):
+                continue
+            # Prefer primary Codex limit_id over sub-feature limits when present
+            if rl.get("limit_id") not in (None, "codex") and file_rl is not None:
+                continue
+            file_rl = rl
+            file_iso = obj.get("timestamp") if isinstance(obj.get("timestamp"), str) else None
+            if rl.get("limit_id") in (None, "codex"):
+                break
+
+        if file_rl is not None:
+            obs_dt = parse_iso_utc(file_iso) if file_iso else datetime.fromtimestamp(mtime, tz=timezone.utc)
+            if obs_dt is None:
+                obs_dt = datetime.fromtimestamp(mtime, tz=timezone.utc)
+            obs_iso = obs_dt.isoformat().replace("+00:00", "Z")
+            if best_ts is None or obs_dt > best_ts:
+                best_ts = obs_dt
+                best_iso = obs_iso
+                best_rl = file_rl
+
+    if not best_rl:
+        return [], "No rate_limits events found in recent Codex sessions"
+
+    return parse_codex_rate_limits(best_rl, observed_iso=best_iso, now_utc=now), None
+
+
+def fetch_claude_local_quota(
+    claude_home: Optional[Path] = None,
+    history_path: Optional[Path] = None,
+    window_hours: float = 5.0,
+    now_utc: Optional[datetime] = None,
+) -> Tuple[List[QuotaBucketStatus], Optional[str]]:
+    """
+    Estimate Claude Code's active 5-hour session window strictly from local activity
+    timestamps (`~/.claude/projects/*/*.jsonl` + quota-warmup history).
+    Does NOT fabricate a remaining percentage or access Keychain credentials.
+    """
+    now = now_utc or datetime.now(timezone.utc)
+    base = claude_home or Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")).expanduser()
+    win_delta = timedelta(hours=window_hours)
+    lookback_cutoff = now - (win_delta * 2)
+
+    timestamps: List[datetime] = []
+
+    projects_dir = base / "projects"
+    if projects_dir.is_dir():
+        cutoff_epoch = lookback_cutoff.timestamp()
+        recent_files: List[Tuple[float, Path]] = []
+        for root, _, names in os.walk(projects_dir):
+            for name in names:
+                if name.endswith(".jsonl"):
+                    p = Path(root) / name
+                    try:
+                        mt = p.stat().st_mtime
+                        if mt >= cutoff_epoch:
+                            recent_files.append((mt, p))
+                    except OSError:
+                        continue
+        recent_files.sort(key=lambda item: item[0], reverse=True)
+        for mt, fpath in recent_files[:12]:
+            file_had_ts = False
+            for line in _read_tail_lines(fpath, max_bytes=131072):
+                if '"timestamp"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                ts_raw = obj.get("timestamp") if isinstance(obj, dict) else None
+                if isinstance(ts_raw, str):
+                    dt = parse_iso_utc(ts_raw)
+                    if dt and lookback_cutoff <= dt <= now + timedelta(minutes=5):
+                        timestamps.append(dt)
+                        file_had_ts = True
+            if not file_had_ts:
+                timestamps.append(datetime.fromtimestamp(mt, tz=timezone.utc))
+
+    # Also include confirmed Claude warmups from local history.jsonl
+    hist = history_path or DEFAULT_HISTORY_PATH
+    for rec in read_history(hist, limit=40):
+        if rec.get("provider") == "claude" and rec.get("status") == "warmed":
+            dt = parse_iso_utc(str(rec.get("timestamp_utc", "")))
+            if dt and lookback_cutoff <= dt <= now + timedelta(minutes=5):
+                timestamps.append(dt)
+
+    if not base.exists() and not timestamps:
+        return [], "Claude Code local directory not found"
+
+    timestamps.sort()
+    # Keep timestamps within the active 5h lookback from now
+    recent_active = [t for t in timestamps if (now - t) < win_delta]
+    if not recent_active:
+        last_obs = timestamps[-1].isoformat().replace("+00:00", "Z") if timestamps else None
+        return [
+            QuotaBucketStatus(
+                bucket_id="claude-5h",
+                group_name="Claude Code",
+                remaining_fraction=None,
+                reset_time_iso=None,
+                active=False,
+                description="Estimated from local logs (CLI has no % API)",
+                source="claude",
+                kind="5h",
+                precision="estimated",
+                observed_time_iso=last_obs,
+            )
+        ], None
+
+    # Walk backwards from latest activity to find the start of the active 5h session cluster
+    cluster_start = recent_active[-1]
+    for prev in reversed(timestamps):
+        if prev > cluster_start:
+            continue
+        if (cluster_start - prev) < win_delta:
+            cluster_start = prev
+        else:
+            break
+
+    est_reset = cluster_start + win_delta
+    is_active = est_reset > now
+    return [
+        QuotaBucketStatus(
+            bucket_id="claude-5h",
+            group_name="Claude Code",
+            remaining_fraction=None,
+            reset_time_iso=est_reset.isoformat().replace("+00:00", "Z") if is_active else None,
+            active=is_active,
+            description="Estimated from local activity (CLI has no % API)",
+            source="claude",
+            kind="5h",
+            precision="estimated",
+            observed_time_iso=recent_active[-1].isoformat().replace("+00:00", "Z"),
+        )
+    ], None
 
 
 # ---------------------------------------------------------------------------
@@ -907,14 +1186,20 @@ def run_provider_warmup(
                     record["precheck_warning"] = probe_err
         if usage_map and bucket_key in usage_map:
             bucket = usage_map[bucket_key]
-            record["precheck_remaining"] = round(bucket.remaining_fraction * 100, 1)
+            record["precheck_remaining"] = (
+                round(bucket.remaining_fraction * 100, 1)
+                if bucket.remaining_fraction is not None
+                else None
+            )
             record["precheck_reset_time_utc"] = bucket.reset_time_iso
             if bucket.active and not force:
                 reset_dt = parse_iso_utc(bucket.reset_time_iso or "")
                 local_reset = format_local_dt(reset_dt) if reset_dt else str(bucket.reset_time_iso)
                 record["status"] = "skipped_already_active"
+                rem_pct = round((bucket.remaining_fraction or 0.0) * 100, 1)
+                record["precheck_remaining"] = rem_pct
                 record["reason"] = (
-                    f"5小时窗口已处于激活状态（剩余 {record['precheck_remaining']}%，将于 {local_reset} 刷新），无需重复消耗 token"
+                    f"5小时窗口已处于激活状态（剩余 {rem_pct}%，将于 {local_reset} 刷新），无需重复消耗 token"
                 )
                 record["expected_reset_local"] = local_reset
                 record["duration_seconds"] = round(time.monotonic() - started, 2)
@@ -1509,7 +1794,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         sched_txt = " | ".join(line.strip() for line in pm.stdout.splitlines() if line.strip())
         print(f"pmset 定时唤醒 : {sched_txt or '未配置'}")
 
-    # Live Antigravity 5h quota if available
+    # Live multi-platform 5h quota if available
     if not args.no_live_probe:
         agy_bin = resolve_binary("agy", env)
         if agy_bin:
@@ -1520,7 +1805,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 for key in ("gemini-5h", "3p-5h"):
                     if key in usage_map:
                         b = usage_map[key]
-                        pct = round(b.remaining_fraction * 100, 1)
+                        pct = round((b.remaining_fraction or 0.0) * 100, 1)
                         if b.active and b.reset_time_iso:
                             dt = parse_iso_utc(b.reset_time_iso)
                             reset_str = format_local_dt(dt) if dt else b.reset_time_iso
@@ -1529,6 +1814,21 @@ def cmd_status(args: argparse.Namespace) -> int:
                             print(f"  {b.group_name:<22}: 剩余 {pct:>5.1f}% | 未起表（满血待机）")
             elif err:
                 print(f"  (探测失败: {err})")
+
+        codex_buckets, _ = fetch_codex_local_quota()
+        claude_buckets, _ = fetch_claude_local_quota(history_path=history_path)
+        if codex_buckets or claude_buckets:
+            print()
+            print("--- Codex / Claude Code 本地窗口状态 ---")
+            for b in codex_buckets + claude_buckets:
+                pct_str = f"剩余 {b.remaining_fraction * 100:>5.1f}%" if b.remaining_fraction is not None else "剩余   N/A "
+                tag = "本地快照" if b.precision == "snapshot" else "本地估算"
+                if b.active and b.reset_time_iso:
+                    dt = parse_iso_utc(b.reset_time_iso)
+                    reset_str = format_local_dt(dt) if dt else b.reset_time_iso
+                    print(f"  {b.group_name + ' ' + b.kind:<22}: {pct_str} | {tag} -> {reset_str} 刷新")
+                else:
+                    print(f"  {b.group_name + ' ' + b.kind:<22}: {pct_str} | {tag} · 待机")
 
     records = read_history(history_path, limit=args.limit)
     print()

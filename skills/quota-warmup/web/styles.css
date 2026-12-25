@@ -125,8 +125,32 @@ main { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); pa
   display: flex;
   align-items: center;
 }
-.header-inner { min-height: 76px; gap: 18px }
-.brand-caption { padding-left: 18px; border-left: 1px solid #dcdfea; color: var(--muted); font-size: 14px }
+.header-inner { min-height: 76px; gap: 16px }
+.lang-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--well);
+  border: 1px solid var(--line);
+  flex: none;
+}
+.lang-switch button {
+  min-height: 29px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.lang-switch button:hover { color: var(--ink) }
+.lang-switch button[data-active=true] {
+  background: #fff;
+  color: var(--brand-ink);
+  box-shadow: 0 1px 2px #1a1f4512;
+}
+.brand-caption { padding-left: 16px; border-left: 1px solid #dcdfea; color: var(--muted); font-size: 14px; white-space: nowrap }
 .header-actions { margin-left: auto; gap: 22px; font-size: 13px; color: var(--body) }
 .header-actions .btn { padding-inline: 18px }
 .zone { gap: 6px; color: var(--muted); min-width: 0; overflow-wrap: anywhere }
@@ -150,6 +174,14 @@ main { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); pa
   --iris: #c1b7ff;
   --mint: #69e3cc;
   --inset: clamp(24px, 3vw, 42px);
+  --sun-x: 65%;
+  --sun-y: 58px;
+  --sun-op: 1;
+  --stars-op: 0.88;
+  --night-op: 0;
+  --day-op: 0;
+  --dusk-op: 0;
+  --birds-op: 0.92;
   overflow: hidden;
   border-radius: calc(var(--radius) + 3px);
   color: white;
@@ -168,11 +200,38 @@ main { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); pa
   z-index: -1;
   background:
     linear-gradient(to top, transparent 112px, #121c405e 155px, #101b3c80 190px, transparent 255px),
-    radial-gradient(ellipse 36% 105px at 65% calc(100% - 52px), #fff9bc 1%, #ffc378e0 23%, #ff997973 54%, transparent),
+    radial-gradient(ellipse 36% 105px at var(--sun-x) calc(100% - var(--sun-y) + 6px), #fff9bc 1%, #ffc378e0 23%, #ff997973 54%, transparent),
     radial-gradient(ellipse 69% 175px at 62% calc(100% - 59px), #ffad85 4%, #de8a9c 32%, #836ea6 54%, #39467a9c 82%, transparent),
     linear-gradient(0deg, #6962a2 12px, #324175 100px, #182348 196px, #111a35 280px);
 }
+.sky-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  transition: opacity .65s cubic-bezier(.22, 1, .36, 1);
+}
+.sky-night {
+  opacity: var(--night-op);
+  background: linear-gradient(0deg, #1b2448 0%, #101734 45%, #090e24 100%);
+}
+.sky-day {
+  opacity: var(--day-op);
+  background:
+    radial-gradient(ellipse 60% 160px at var(--sun-x) calc(100% - var(--sun-y)), #fff6ce66 0%, #98c7ff40 48%, transparent 78%),
+    linear-gradient(0deg, #749bd4 10%, #3d63a8 56%, #203b77 100%);
+}
+.sky-dusk {
+  opacity: var(--dusk-op);
+  background:
+    radial-gradient(ellipse 68% 150px at var(--sun-x) calc(100% - var(--sun-y)), #ff8c6688 0%, #c85b7c60 44%, transparent 76%),
+    linear-gradient(0deg, #7f436b 12%, #39285a 60%, #161838 100%);
+}
 .stars, .mountains { position: absolute; inset: 0; background: url("./assets/stars.svg") center top / 100% 248px no-repeat }
+.stars {
+  opacity: var(--stars-op);
+  transition: opacity .65s cubic-bezier(.22, 1, .36, 1);
+  animation: qw-twinkle 7s ease-in-out infinite;
+}
 .stars::before {
   content: "";
   position: absolute;
@@ -186,17 +245,41 @@ main { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap); pa
 }
 .sun {
   position: absolute;
-  bottom: 58px;
-  left: 65%;
+  bottom: var(--sun-y);
+  left: var(--sun-x);
+  opacity: var(--sun-op);
   transform: translate(-50%, 50%);
   width: 69px;
   aspect-ratio: 1;
   border-radius: 50%;
   background: linear-gradient(#fffce9 10%, #fff1b4 65%);
   box-shadow: 0 0 12px #ffedac, 0 0 31px #ffdc84ad, 0 0 60px #ffd17699;
+  transition: left .65s cubic-bezier(.22, 1, .36, 1), bottom .65s cubic-bezier(.22, 1, .36, 1), opacity .65s ease;
+  animation: qw-sun-breath 6s ease-in-out infinite;
 }
 .mountains { background: url("./assets/horizon.svg") center bottom / 100% 162px no-repeat }
-.birds { position: absolute; width: 8.5%; color: #453053; bottom: 80px; left: 47% }
+.birds {
+  position: absolute;
+  width: 8.5%;
+  color: #453053;
+  bottom: 80px;
+  left: 47%;
+  opacity: var(--birds-op);
+  transition: opacity .65s ease;
+  animation: qw-birds-glide 18s ease-in-out infinite;
+}
+@keyframes qw-twinkle {
+  0%, 100% { filter: brightness(1) }
+  50% { filter: brightness(1.18) }
+}
+@keyframes qw-sun-breath {
+  0%, 100% { transform: translate(-50%, 50%) scale(1); box-shadow: 0 0 12px #ffedac, 0 0 31px #ffdc84ad, 0 0 60px #ffd17699 }
+  50% { transform: translate(-50%, 50%) scale(1.04); box-shadow: 0 0 16px #fff3be, 0 0 38px #ffdc84cc, 0 0 74px #ffd176b5 }
+}
+@keyframes qw-birds-glide {
+  0%, 100% { transform: translate3d(-10px, 2px, 0) }
+  50% { transform: translate3d(14px, -5px, 0) }
+}
 .metrics { display: grid; grid-template-columns: repeat(4, 1fr) }
 .metric { display: grid; justify-items: center; align-content: start; gap: 6px; position: relative }
 .metric + .metric::before {
@@ -635,6 +718,9 @@ footer code { font-size: 12px }
   .switch { right: 36px }
   .schedule .actions .btn { padding-inline: 12px; font-size: 13px }
 }
+@media (max-width: 1120px) {
+  .brand-caption { display: none }
+}
 @media (max-width: 959px) {
   :root { --pad: 24px }
   .qw-shell { width: min(92%, 790px) }
@@ -758,11 +844,12 @@ footer code { font-size: 12px }
   footer { gap: 4px; padding-inline: 5px }
 }
 @media (max-width: 455px) {
-  .header-inner { display: grid; grid-template-columns: 1fr auto; gap: 0 4px; padding-block: 10px }
+  .header-inner { display: grid; grid-template-columns: 1fr auto; gap: 6px 4px; padding-block: 10px }
+  .lang-switch { grid-column: 1 / -1; justify-self: start }
   .header-actions { display: contents }
   h1 { grid-column: 1; font-size: 18px; position: relative; padding-left: 44px }
   h1 img { position: absolute; top: 5px; left: 0; width: 35px; height: 35px }
-  .header-actions .btn { grid-area: 1 / 2 / 3 }
+  .header-actions .btn { grid-area: 2 / 2 / 4 }
   .scheduler-state { grid-column: 1; justify-self: start; margin-left: 45px; margin-top: -1px; min-height: 24px; padding: 1px 0 0; font-size: 12px }
   .scheduler-state::before { box-shadow: none; width: 6px; height: 6px }
   .header-actions .btn { min-height: 41px }
@@ -789,6 +876,140 @@ footer code { font-size: 12px }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important }
+}
+
+/* Silky Drum Wheel Pickers */
+.wheel-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 18px;
+}
+.wheel-field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.wheel-label {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--body);
+}
+.qw-wheel-control {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 108px;
+  border-radius: 14px;
+  background: linear-gradient(180deg, #f3f4fa 0%, #fafbff 50%, #f3f4fa 100%);
+  border: 1px solid #dfe3ef;
+  box-shadow: inset 0 1px 2px #1b224f0a;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.qw-wheel-control::before {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 50%;
+  height: 34px;
+  transform: translateY(-50%);
+  border-radius: 9px;
+  background: #ffffffd9;
+  border: 1px solid #d4d7f7;
+  box-shadow: 0 1px 4px #4543c914;
+  pointer-events: none;
+  z-index: 0;
+}
+.qw-wheel-col {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 0;
+  height: 100%;
+  overflow-y: auto;
+  scroll-snap-type: y mandatory;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  padding-block: 37px;
+  cursor: grab;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 28%, #000 72%, transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 28%, #000 72%, transparent 100%);
+}
+.qw-wheel-col::-webkit-scrollbar { display: none }
+.qw-wheel-col.is-dragging { cursor: grabbing; scroll-snap-type: none }
+.qw-wheel-item {
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  scroll-snap-align: center;
+  font-size: 17px;
+  font-weight: 560;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  transform-origin: center center;
+  will-change: transform, opacity;
+  cursor: pointer;
+}
+.qw-wheel-item[data-selected="true"] {
+  color: var(--ink);
+  font-weight: 680;
+}
+.qw-wheel-control--buffer .qw-wheel-item {
+  font-size: 14.5px;
+  padding-inline: 8px;
+  white-space: nowrap;
+}
+.qw-wheel-sep {
+  position: relative;
+  z-index: 1;
+  flex: none;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--brand);
+  padding-inline: 2px;
+  line-height: 1;
+  margin-top: -2px;
+  pointer-events: none;
+}
+.window-row {
+  margin-top: 14px;
+}
+.window-row label {
+  display: grid;
+  grid-template-columns: 1fr 132px;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--body);
+}
+
+/* Multi-platform quota source badges */
+.qw-quota-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .02em;
+  background: #eceefe;
+  color: var(--brand-ink);
+  margin-left: 6px;
+}
+.qw-quota-tag[data-precision="snapshot"] { background: #e8f5ff; color: #0f5da8 }
+.qw-quota-tag[data-precision="estimated"] { background: #fff3e5; color: var(--warn) }
+.qw-quota-card[data-precision="estimated"] .qw-quota-bar-fill {
+  background: repeating-linear-gradient(115deg, #ffffff40 0 3px, transparent 3px 6px), #d98236;
+}
+@media (max-width: 480px) {
+  .wheel-grid { grid-template-columns: minmax(0, 1fr); gap: 12px }
 }
 @media (forced-colors: active) {
   button[data-active=true] { outline: 2px solid Highlight }

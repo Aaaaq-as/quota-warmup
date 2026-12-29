@@ -594,8 +594,9 @@ class WarmupAppState:
         python_bin = sys.executable or qw.resolve_binary("python3", env) or "/usr/bin/python3"
 
         if backend == "launchd":
+            runner_path = qw.get_launchd_runner_path(self.config_path)
             plist_data = qw.build_launchd_plist(
-                script_path=script_path,
+                script_path=runner_path,
                 config_path=self.config_path,
                 log_dir=self.history_path.parent,
                 trigger_time=sched["trigger_time"],
@@ -606,6 +607,7 @@ class WarmupAppState:
             return {
                 "backend": "launchd",
                 "target_path": str(self.plist_path),
+                "runner_path": str(runner_path),
                 "content": plistlib.dumps(plist_data).decode("utf-8"),
                 "can_install": platform.system() == "Darwin",
             }
@@ -951,6 +953,8 @@ def make_handler(state: WarmupAppState):
                             raise ValueError("launchd 安装仅支持 macOS")
                         state.history_path.parent.mkdir(parents=True, exist_ok=True)
                         state.plist_path.parent.mkdir(parents=True, exist_ok=True)
+                        runner_path = qw.get_launchd_runner_path(state.config_path)
+                        qw.stage_launchd_runner((SCRIPTS_DIR / "quota_warmup.py").resolve(), runner_path)
                         uid = os.getuid()
                         subprocess.run(
                             ["launchctl", "bootout", f"gui/{uid}/{qw.LAUNCHD_LABEL}"],

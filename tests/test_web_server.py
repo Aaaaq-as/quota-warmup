@@ -220,7 +220,11 @@ class TestWebServerAndContract(unittest.TestCase):
         # Schedule preview & antigravity-sidecar write
         code, text, _ = self._req("GET", "/api/schedule?backend=launchd")
         self.assertEqual(code, 200)
-        self.assertIn("dev.quota-warmup.agent", json.loads(text)["content"])
+        sched_preview = json.loads(text)
+        self.assertIn("dev.quota-warmup.agent", sched_preview["content"])
+        expected_runner = str((self.cfg_path.resolve().parent / "bin" / "quota_warmup.py"))
+        self.assertEqual(sched_preview["runner_path"], expected_runner)
+        self.assertIn(expected_runner, sched_preview["content"])
 
         code, text, _ = self._req(
             "POST",

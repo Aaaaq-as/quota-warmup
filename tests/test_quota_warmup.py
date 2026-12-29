@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -254,6 +255,41 @@ class TestSchedulersAndParsers(unittest.TestCase):
         self.assertIsInstance(plist_wk["StartCalendarInterval"], list)
         self.assertEqual(len(plist_wk["StartCalendarInterval"]), 5)
         self.assertEqual(plist_wk["StartCalendarInterval"][0]["Weekday"], 1)
+
+    def test_launchd_runner_staging_avoids_macos_tcc_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            docs_script = fake_home / "Documents" / "repo" / "quota_warmup.py"
+            docs_script.parent.mkdir(parents=True, exist_ok=True)
+            docs_script.write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+
+            self.assertTrue(qw.is_macos_tcc_protected_path(docs_script, home_dir=fake_home))
+            self.assertTrue(
+                qw.is_macos_tcc_protected_path(fake_home / "Desktop" / "a.py", home_dir=fake_home)
+            )
+            self.assertTrue(
+                qw.is_macos_tcc_protected_path(fake_home / "Downloads" / "a.py", home_dir=fake_home)
+            )
+            self.assertFalse(
+                qw.is_macos_tcc_protected_path(fake_home / ".quota-warmup" / "bin" / "quota_warmup.py", home_dir=fake_home)
+            )
+
+            # Config in non-TCC dir -> stages inside config_dir/bin
+            cfg_safe = fake_home / ".quota-warmup" / "config.json"
+            runner_safe = qw.get_launchd_runner_path(cfg_safe, home_dir=fake_home)
+            self.assertEqual(runner_safe, (fake_home / ".quota-warmup" / "bin" / "quota_warmup.py").resolve())
+
+            # Config itself inside Documents -> falls back to home/.quota-warmup/bin
+            cfg_docs = fake_home / "Documents" / "config.json"
+            runner_fallback = qw.get_launchd_runner_path(cfg_docs, home_dir=fake_home)
+            self.assertEqual(runner_fallback, (fake_home / ".quota-warmup" / "bin" / "quota_warmup.py").resolve())
+
+            staged = qw.stage_launchd_runner(docs_script, runner_safe)
+            self.assertTrue(staged.exists())
+            self.assertEqual(staged.read_text(encoding="utf-8"), docs_script.read_text(encoding="utf-8"))
+            self.assertTrue(os.access(staged, os.X_OK))
+            # Idempotent self-stage should succeed without error
+            self.assertEqual(qw.stage_launchd_runner(staged, staged), staged)
 
     def test_pmset_commands(self) -> None:
         cmds = qw.build_pmset_commands("07:00", [1, 2, 3, 4, 5])

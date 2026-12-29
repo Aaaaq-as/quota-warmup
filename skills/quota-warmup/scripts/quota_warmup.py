@@ -35,6 +35,7 @@ DEFAULT_CONFIG_PATH = DEFAULT_STATE_DIR / "config.json"
 DEFAULT_LOG_DIR = DEFAULT_STATE_DIR / "logs"
 DEFAULT_HISTORY_PATH = DEFAULT_LOG_DIR / "history.jsonl"
 DEFAULT_SANDBOX_DIR = DEFAULT_STATE_DIR / "sandbox"
+DEFAULT_RUNNER_DIR = DEFAULT_STATE_DIR / "bin"
 DEFAULT_PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
 DEFAULT_ANTIGRAVITY_SIDECAR_PATH = (
     Path.home() / ".gemini" / "config" / "sidecars" / "quota-warmup" / "sidecar.json"
@@ -1283,6 +1284,51 @@ def run_provider_warmup(
 # Scheduler Generators (macOS launchd / Linux cron / Antigravity sidecar)
 # ---------------------------------------------------------------------------
 
+MACOS_TCC_PROTECTED_SUBDIRS = (
+    ("Documents",),
+    ("Desktop",),
+    ("Downloads",),
+    ("Library", "Mobile Documents"),
+)
+
+
+def is_macos_tcc_protected_path(path: Path, home_dir: Optional[Path] = None) -> bool:
+    """Return True if path resides inside a macOS TCC-protected user directory."""
+    resolved = path.expanduser().resolve()
+    home = (home_dir or Path.home()).expanduser().resolve()
+    for parts in MACOS_TCC_PROTECTED_SUBDIRS:
+        protected = home.joinpath(*parts)
+        try:
+            resolved.relative_to(protected)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def get_launchd_runner_path(config_path: Path, home_dir: Optional[Path] = None) -> Path:
+    """Return a TCC-safe runtime path for the launchd-invoked quota_warmup.py runner."""
+    cfg_dir = config_path.expanduser().resolve().parent
+    if is_macos_tcc_protected_path(cfg_dir, home_dir=home_dir):
+        base_dir = (home_dir or Path.home()).expanduser().resolve() / ".quota-warmup"
+    else:
+        base_dir = cfg_dir
+    return base_dir / "bin" / "quota_warmup.py"
+
+
+def stage_launchd_runner(source_script: Path, runner_path: Path) -> Path:
+    """Atomically copy the standalone quota_warmup.py script to a TCC-safe runtime path."""
+    src = source_script.expanduser().resolve()
+    dst = runner_path.expanduser().resolve()
+    if src == dst:
+        return dst
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    shutil.copy2(src, tmp_path)
+    os.chmod(tmp_path, 0o755)
+    os.replace(tmp_path, dst)
+    return dst
+
 
 def build_launchd_plist(
     *,
@@ -1610,8 +1656,9 @@ def cmd_schedule(args: argparse.Namespace) -> int:
         backend = "launchd" if platform.system() == "Darwin" else "cron"
 
     if backend == "launchd":
+        runner_path = get_launchd_runner_path(config_path)
         plist_data = build_launchd_plist(
-            script_path=script_path,
+            script_path=runner_path,
             config_path=config_path,
             log_dir=DEFAULT_LOG_DIR,
             trigger_time=sched["trigger_time"],
@@ -1624,6 +1671,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
 
         if not args.install:
             print(f"# 预览 LaunchAgent 配置（目标路径: {plist_path}）")
+            print(f"# 安装时会自动同步运行脚本至非 TCC 目录: {runner_path}")
             print("# 添加 --install 参数即可写入并注册到 macOS launchd")
             print(plist_xml)
             return 0
@@ -1634,6 +1682,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
 
         DEFAULT_LOG_DIR.mkdir(parents=True, exist_ok=True)
         plist_path.parent.mkdir(parents=True, exist_ok=True)
+        staged_script = stage_launchd_runner(script_path, runner_path)
         uid = os.getuid()
         # Unload existing agent if present (ignore errors if not loaded)
         subprocess.run(
@@ -1653,6 +1702,7 @@ def cmd_schedule(args: argparse.Namespace) -> int:
             print(f"[FAIL] launchctl bootstrap 失败: {(proc.stderr or proc.stdout).strip()}")
             return 1
         print(f"[OK] macOS LaunchAgent 已安装并加载: {plist_path}")
+        print(f"     运行脚本: {staged_script}")
         print(
             f"     触发时间: {sched['trigger_time']} [{days_to_human(sched['trigger_days'])}]"
         )
@@ -1868,6 +1918,18 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"电源状态       : {first_line or '未知'}")
         loaded, detail = get_launchd_status()
         print(f"LaunchAgent    : {detail} ({DEFAULT_PLIST_PATH})")
+        if DEFAULT_PLIST_PATH.exists():
+            try:
+                plist_obj = plistlib.loads(DEFAULT_PLIST_PATH.read_bytes())
+                prog_args = plist_obj.get("ProgramArguments") or []
+                if len(prog_args) >= 2 and is_macos_tcc_protected_path(Path(prog_args[1])):
+                    print(
+                        "  [!] 警告: LaunchAgent 指向受 macOS TCC 保护的目录 "
+                        f"({prog_args[1]})，后台触发会报 Operation not permitted；"
+                        "请重新执行 `schedule --backend launchd --install` 同步到 ~/.quota-warmup/bin/"
+                    )
+            except Exception:
+                pass
 
     config_path = Path(args.config).expanduser()
     print(f"配置文件       : {'存在' if config_path.exists() else '未创建'} ({config_path})")

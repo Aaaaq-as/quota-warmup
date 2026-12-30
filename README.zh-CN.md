@@ -1,5 +1,11 @@
 # Quota Warmup — AI 5 小时额度错峰预热 Skill
 
+[![CI](https://github.com/Aaaaq-as/quota-warmup/actions/workflows/ci.yml/badge.svg)](https://github.com/Aaaaq-as/quota-warmup/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Aaaaq-as/quota-warmup)](https://github.com/Aaaaq-as/quota-warmup/releases)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
+[![零第三方依赖](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](./CONTRIBUTING.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
+
 > 起床前自动发一句极小 token 的 `"OK"`，提前按下 5 小时配额倒计时；等你 11:00 起床高强度干完第一轮，12:00 准时解锁新一轮满额——把白天 4 小时干等空窗，变成**双槽满血无缝连发**。
 
 兼容 **Antigravity (Gemini CLI / Desktop)**、**Claude Code**、**OpenAI Codex CLI** 与任意自定义 CLI，遵循开放 Agent Skills 规范，纯 Python 3 标准库实现（**零第三方依赖**），附带零构建本地双语 Web 控制台（默认英文，首页左上角可一键切换 **`EN / 中文`**）。
@@ -92,8 +98,10 @@ python3 skills/quota-warmup/scripts/quota_warmup.py ui
 ```bash
 SCRIPT="skills/quota-warmup/scripts/quota_warmup.py"
 
-# 1. 环境体检（探测已安装的 CLI、时区、电源与定时状态）
+# 1. 环境体检（探测已安装的 CLI、时区、电源、pmset 唤醒与 launchd/TCC 同步状态）
 python3 "$SCRIPT" doctor
+python3 "$SCRIPT" doctor --json
+python3 "$SCRIPT" --version
 
 # 2. 试算时间方案（不落盘、不耗 token）
 python3 "$SCRIPT" plan --work-start 11:00 --buffer-minutes 60 --days daily

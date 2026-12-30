@@ -362,6 +362,7 @@ class WarmupAppState:
             providers=["agy-gemini", "agy-3p", "claude", "codex"],
             timezone_name=qw.detect_iana_timezone(),
         )
+        cfg["runtime"]["sandbox_dir"] = str(self.config_path.parent / "sandbox")
         for p_name, p_cfg in cfg["providers"].items():
             p_cfg["enabled"] = p_name in detected
         return cfg, False
@@ -447,6 +448,9 @@ class WarmupAppState:
             wh, wm = qw.parse_hhmm(plan.work_start)
             ui_refresh_at = qw.format_hhmm(wh * 60 + wm + plan.buffer_minutes)
 
+        sandbox_dir = Path(
+            existing_runtime.get("sandbox_dir") or (self.config_path.parent / "sandbox")
+        ).expanduser()
         cfg = {
             "version": 1,
             "timezone": tz_name,
@@ -468,13 +472,13 @@ class WarmupAppState:
             "runtime": {
                 "wait_network_seconds": wait_net,
                 "debounce_minutes": debounce,
-                "sandbox_dir": str(existing_runtime.get("sandbox_dir") or qw.DEFAULT_SANDBOX_DIR),
+                "sandbox_dir": str(sandbox_dir),
             },
             "providers": sanitized_providers,
         }
         qw.save_config(self.config_path, cfg)
-        qw.DEFAULT_SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
-        qw.DEFAULT_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        sandbox_dir.mkdir(parents=True, exist_ok=True)
+        self.history_path.parent.mkdir(parents=True, exist_ok=True)
         return cfg, plan
 
     def get_live_quota(self, force_refresh: bool = False) -> Dict[str, Any]:
@@ -603,6 +607,7 @@ class WarmupAppState:
                 trigger_days=sched["trigger_days"],
                 python_bin=python_bin,
                 env_path=env["PATH"],
+                history_path=self.history_path,
             )
             return {
                 "backend": "launchd",
@@ -632,6 +637,7 @@ class WarmupAppState:
                 trigger_time=sched["trigger_time"],
                 trigger_days=sched["trigger_days"],
                 python_bin=python_bin,
+                history_path=self.history_path,
             )
             return {
                 "backend": "cron",
@@ -892,7 +898,9 @@ def make_handler(state: WarmupAppState):
                         raise ValueError("没有已启用的平台可运行，请先勾选并保存配置")
 
                     env = qw.build_augmented_env(cfg.get("runtime", {}).get("extra_paths"))
-                    sandbox_dir = Path(cfg.get("runtime", {}).get("sandbox_dir") or qw.DEFAULT_SANDBOX_DIR).expanduser()
+                    sandbox_dir = Path(
+                        cfg.get("runtime", {}).get("sandbox_dir") or (state.config_path.parent / "sandbox")
+                    ).expanduser()
                     window_hours = float(cfg.get("schedule", {}).get("window_hours", 5.0))
                     debounce = int(cfg.get("runtime", {}).get("debounce_minutes", 15))
 

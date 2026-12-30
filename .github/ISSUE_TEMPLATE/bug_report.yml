@@ -1,0 +1,38 @@
+name: Bug report
+description: Report an issue with CLI scheduling, quota probing, macOS launchd/pmset, or the local Web UI
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Run `python3 skills/quota-warmup/scripts/quota_warmup.py ...`
+        2. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Doctor output
+      description: Run `python3 skills/quota-warmup/scripts/quota_warmup.py doctor --json` and paste the output. Please review and redact personal usernames, local absolute paths, or power schedule details you do not wish to share publicly.
+      render: json
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux
+        - WSL / Windows
+    validations:
+      required: true

@@ -13,6 +13,7 @@ Supported providers: agy-gemini, agy-3p, claude, codex, custom.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 APP_NAME = "quota-warmup"
+VERSION = "0.2.0"
 LAUNCHD_LABEL = "dev.quota-warmup.agent"
 DEFAULT_STATE_DIR = Path.home() / ".quota-warmup"
 DEFAULT_CONFIG_PATH = DEFAULT_STATE_DIR / "config.json"
@@ -1340,6 +1342,7 @@ def build_launchd_plist(
     python_bin: str,
     env_path: str,
     label: str = LAUNCHD_LABEL,
+    history_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Generate macOS launchd LaunchAgent plist dictionary."""
     hour, minute = parse_hhmm(trigger_time)
@@ -1351,15 +1354,19 @@ def build_launchd_plist(
             {"Weekday": day, "Hour": hour, "Minute": minute} for day in uniq_days
         ]
 
+    prog_args = [
+        python_bin,
+        str(script_path.resolve()),
+        "run",
+        "--config",
+        str(config_path.resolve()),
+    ]
+    if history_path is not None:
+        prog_args.extend(["--history", str(history_path.resolve())])
+
     return {
         "Label": label,
-        "ProgramArguments": [
-            python_bin,
-            str(script_path.resolve()),
-            "run",
-            "--config",
-            str(config_path.resolve()),
-        ],
+        "ProgramArguments": prog_args,
         "StartCalendarInterval": calendar_interval,
         "RunAtLoad": False,
         "KeepAlive": False,
@@ -1380,14 +1387,16 @@ def build_cron_line(
     trigger_time: str,
     trigger_days: Sequence[int],
     python_bin: str,
+    history_path: Optional[Path] = None,
 ) -> str:
     """Generate standard crontab entry for Linux/macOS cron users."""
     hour, minute = parse_hhmm(trigger_time)
     dow = days_to_cron_field(trigger_days)
     log_file = (log_dir / "cron.log").resolve()
+    history_part = f' --history "{history_path.resolve()}"' if history_path is not None else ""
     return (
         f"{minute} {hour} * * {dow} "
-        f'"{python_bin}" "{script_path.resolve()}" run --config "{config_path.resolve()}" '
+        f'"{python_bin}" "{script_path.resolve()}" run --config "{config_path.resolve()}"{history_part} '
         f'>> "{log_file}" 2>&1'
     )
 
@@ -1433,20 +1442,75 @@ def build_pmset_commands(wake_time: str, wake_days: Sequence[int]) -> Dict[str, 
     }
 
 
-def get_launchd_status(label: str = LAUNCHD_LABEL) -> Tuple[bool, str]:
-    """Check if the LaunchAgent is currently loaded in macOS launchd."""
-    if platform.system() != "Darwin":
-        return False, "非 macOS 环境"
+def _probe_launchd_status(
+    label: str = LAUNCHD_LABEL,
+    *,
+    env: Optional[Dict[str, str]] = None,
+    launchctl_bin: Optional[str] = None,
+    system_name: Optional[str] = None,
+    timeout: int = 5,
+) -> Tuple[Optional[bool], str, str, Optional[str]]:
+    """Probe macOS launchd status safely.
+
+    Returns ``(loaded, status, detail, warning)`` where ``status`` is one of
+    ``loaded``, ``not_loaded``, ``unavailable``, or ``unsupported``.
+    """
+    sys_name = system_name if system_name is not None else platform.system()
+    if sys_name != "Darwin":
+        return False, "unsupported", "非 macOS 环境", None
+
+    effective_env = env if env is not None else build_augmented_env()
+    bin_path = launchctl_bin if launchctl_bin is not None else resolve_binary("launchctl", effective_env)
+    if not bin_path:
+        msg = "未找到 launchctl，无法检测 LaunchAgent 加载状态。"
+        return None, "unavailable", "无法检测 (未找到 launchctl)", msg
+
     uid = os.getuid()
-    proc = subprocess.run(
-        ["launchctl", "print", f"gui/{uid}/{label}"],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            [bin_path, "print", f"gui/{uid}/{label}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env=effective_env,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        msg = f"launchctl print gui/{uid}/{label} 检测超时 ({timeout}s)。"
+        return None, "unavailable", f"无法检测 (超时 {timeout}s)", msg
+    except (OSError, subprocess.SubprocessError) as exc:
+        msg = f"launchctl 执行失败: {exc}"
+        return None, "unavailable", f"无法检测 ({exc})", msg
+
     if proc.returncode == 0:
-        return True, f"已加载 (gui/{uid}/{label})"
-    return False, "未加载"
+        return True, "loaded", f"已加载 (gui/{uid}/{label})", None
+
+    combined = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+    lower_combined = combined.lower()
+    if proc.returncode == 113 or "could not find service" in lower_combined:
+        return False, "not_loaded", "未加载", None
+
+    first_err = combined.splitlines()[0].strip() if combined else f"exit {proc.returncode}"
+    msg = f"launchctl print 返回异常状态 ({proc.returncode}): {first_err}"
+    return None, "unavailable", f"无法检测 (exit {proc.returncode})", msg
+
+
+def get_launchd_status(
+    label: str = LAUNCHD_LABEL,
+    *,
+    env: Optional[Dict[str, str]] = None,
+    launchctl_bin: Optional[str] = None,
+    timeout: int = 5,
+) -> Tuple[bool, str]:
+    """Check if the LaunchAgent is currently loaded in macOS launchd."""
+    loaded, _, detail, _ = _probe_launchd_status(
+        label=label,
+        env=env,
+        launchctl_bin=launchctl_bin,
+        timeout=timeout,
+    )
+    return loaded is True, detail
 
 
 # ---------------------------------------------------------------------------
@@ -1895,44 +1959,305 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_doctor(args: argparse.Namespace) -> int:
+def _file_sha256(path: Path) -> Optional[str]:
+    """Return SHA-256 hex digest of *path*, or None if unreadable."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def collect_doctor_report(
+    config_path: Path,
+    *,
+    plist_path: Optional[Path] = None,
+    source_script: Optional[Path] = None,
+    home_dir: Optional[Path] = None,
+    system_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Collect structured environment and scheduler health diagnostics."""
     env = build_augmented_env()
-    print("=== Quota Warmup 环境体检 (Doctor) ===")
-    print(f"OS / Python    : {platform.system()} {platform.release()} / Python {platform.python_version()}")
-    print(f"检测到时区     : {detect_iana_timezone()}")
+    sys_name = system_name if system_name is not None else platform.system()
+    clis = {cli: resolve_binary(cli, env) for cli in ("agy", "claude", "codex", "pmset", "launchctl")}
+    warnings: List[str] = []
+
+    raw_config_path = config_path
+    effective_config_path: Optional[Path] = None
+    config_exists: Optional[bool] = None
+    try:
+        effective_config_path = raw_config_path.expanduser()
+        config_exists = effective_config_path.exists()
+    except (OSError, RuntimeError) as exc:
+        warnings.append(f"无法检查配置文件路径 ({raw_config_path}): {exc}")
+
+    report: Dict[str, Any] = {
+        "version": VERSION,
+        "os": f"{sys_name} {platform.release()}",
+        "python": platform.python_version(),
+        "timezone": detect_iana_timezone(),
+        "clis": clis,
+        "config": {
+            "path": str(effective_config_path if effective_config_path is not None else raw_config_path),
+            "exists": config_exists,
+        },
+        "warnings": warnings,
+    }
+
+    if sys_name == "Darwin":
+        pmset_bin = clis.get("pmset")
+        power_status = "unavailable"
+        pmset_lines: List[str] = []
+        pmset_schedule_status = "unavailable"
+
+        if not pmset_bin:
+            warnings.append("未找到 pmset，无法检测电源状态与定时电源计划。")
+        else:
+            try:
+                batt = subprocess.run(
+                    [pmset_bin, "-g", "batt"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    env=env,
+                    timeout=5,
+                )
+                if batt.returncode == 0:
+                    first_line = (batt.stdout or "").splitlines()[0].strip() if batt.stdout else ""
+                    power_status = first_line or "unknown"
+                else:
+                    err_text = (batt.stderr or batt.stdout or "").strip()
+                    err_line = err_text.splitlines()[0].strip() if err_text else f"exit {batt.returncode}"
+                    warnings.append(f"pmset -g batt 返回非零状态 ({batt.returncode}): {err_line}")
+            except subprocess.TimeoutExpired:
+                warnings.append("pmset -g batt 检测超时 (5s)。")
+            except (OSError, subprocess.SubprocessError) as exc:
+                warnings.append(f"pmset -g batt 执行失败: {exc}")
+
+            try:
+                sched = subprocess.run(
+                    [pmset_bin, "-g", "sched"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    env=env,
+                    timeout=5,
+                )
+                if sched.returncode == 0:
+                    pmset_lines = [line.strip() for line in (sched.stdout or "").splitlines() if line.strip()]
+                    pmset_schedule_status = "ok" if pmset_lines else "empty"
+                else:
+                    err_text = (sched.stderr or sched.stdout or "").strip()
+                    err_line = err_text.splitlines()[0].strip() if err_text else f"exit {sched.returncode}"
+                    warnings.append(f"pmset -g sched 返回非零状态 ({sched.returncode}): {err_line}")
+            except subprocess.TimeoutExpired:
+                warnings.append("pmset -g sched 检测超时 (5s)。")
+            except (OSError, subprocess.SubprocessError) as exc:
+                warnings.append(f"pmset -g sched 执行失败: {exc}")
+
+        report["power_status"] = power_status
+        report["pmset_schedule"] = pmset_lines
+        report["pmset_schedule_status"] = pmset_schedule_status
+
+        loaded, launchd_status, detail, launchd_warning = _probe_launchd_status(
+            env=env,
+            launchctl_bin=clis.get("launchctl"),
+            system_name=sys_name,
+        )
+        if launchd_warning:
+            warnings.append(launchd_warning)
+
+        raw_plist_path = plist_path if plist_path is not None else DEFAULT_PLIST_PATH
+        effective_plist_path: Optional[Path] = None
+        plist_exists: Optional[bool] = None
+        try:
+            effective_plist_path = raw_plist_path.expanduser()
+            plist_exists = effective_plist_path.exists()
+        except (OSError, RuntimeError) as exc:
+            warnings.append(f"无法检查 LaunchAgent plist 路径 ({raw_plist_path}): {exc}")
+
+        launchd_info: Dict[str, Any] = {
+            "loaded": loaded,
+            "status": launchd_status,
+            "detail": detail,
+            "plist_path": str(effective_plist_path if effective_plist_path is not None else raw_plist_path),
+            "plist_exists": plist_exists,
+            "runner_path": None,
+            "runner_exists": None,
+            "runner_in_tcc_dir": False,
+            "runner_out_of_sync": None,
+        }
+        if effective_plist_path is not None and plist_exists:
+            try:
+                plist_bytes = effective_plist_path.read_bytes()
+            except OSError as exc:
+                warnings.append(f"无法读取 LaunchAgent plist ({effective_plist_path}): {exc}")
+            else:
+                try:
+                    plist_obj = plistlib.loads(plist_bytes)
+                except Exception as exc:
+                    warnings.append(f"无法解析 LaunchAgent plist ({effective_plist_path}): {exc}")
+                else:
+                    if not isinstance(plist_obj, dict):
+                        warnings.append(f"LaunchAgent plist 根对象格式无效 ({effective_plist_path})。")
+                    else:
+                        prog_args = plist_obj.get("ProgramArguments")
+                        if (
+                            not isinstance(prog_args, list)
+                            or len(prog_args) < 2
+                            or not all(isinstance(arg, str) for arg in prog_args)
+                            or not prog_args[0].strip()
+                            or not prog_args[1].strip()
+                        ):
+                            warnings.append(
+                                f"LaunchAgent plist 缺少有效的 ProgramArguments 参数列表 ({effective_plist_path})。"
+                            )
+                        else:
+                            raw_runner = prog_args[1]
+                            launchd_info["runner_path"] = raw_runner
+                            try:
+                                runner_file = Path(raw_runner).expanduser()
+                                launchd_info["runner_path"] = str(runner_file)
+                                runner_present = runner_file.exists()
+                                runner_is_file = runner_file.is_file() if runner_present else False
+                            except (OSError, RuntimeError) as exc:
+                                launchd_info["runner_exists"] = None
+                                launchd_info["runner_out_of_sync"] = None
+                                warnings.append(f"无法检查 LaunchAgent 运行脚本路径 ({raw_runner}): {exc}")
+                            else:
+                                if not runner_present:
+                                    launchd_info["runner_exists"] = False
+                                    warnings.append(
+                                        f"LaunchAgent 指向的运行脚本不存在 ({runner_file})；"
+                                        "请重新执行 `schedule --backend launchd --install` 修复。"
+                                    )
+                                elif not runner_is_file:
+                                    launchd_info["runner_exists"] = False
+                                    warnings.append(
+                                        f"LaunchAgent 指向的运行脚本不是普通文件 ({runner_file})；"
+                                        "请重新执行 `schedule --backend launchd --install` 修复。"
+                                    )
+                                else:
+                                    launchd_info["runner_exists"] = True
+                                    try:
+                                        in_tcc = is_macos_tcc_protected_path(runner_file, home_dir=home_dir)
+                                    except (OSError, RuntimeError) as exc:
+                                        in_tcc = False
+                                        warnings.append(f"无法校验运行脚本 TCC 目录归属 ({runner_file}): {exc}")
+                                    if in_tcc:
+                                        launchd_info["runner_in_tcc_dir"] = True
+                                        warnings.append(
+                                            f"LaunchAgent 指向受 macOS TCC 保护的目录 ({runner_file})，后台触发会报 Operation not permitted；"
+                                            "请重新执行 `schedule --backend launchd --install` 同步到 ~/.quota-warmup/bin/"
+                                        )
+                                    try:
+                                        src = (source_script or Path(__file__)).expanduser().resolve()
+                                        runner_resolved = runner_file.resolve()
+                                        src_is_file = src.is_file()
+                                    except (OSError, RuntimeError) as exc:
+                                        launchd_info["runner_out_of_sync"] = None
+                                        warnings.append(f"无法解析运行脚本路径以校验版本 ({runner_file}): {exc}")
+                                    else:
+                                        expected_staged: Optional[Path] = None
+                                        if effective_config_path is not None:
+                                            try:
+                                                expected_staged = get_launchd_runner_path(
+                                                    effective_config_path, home_dir=home_dir
+                                                ).resolve()
+                                            except (OSError, RuntimeError) as exc:
+                                                expected_staged = None
+                                                warnings.append(
+                                                    f"无法推导预期 staged runner 路径 ({effective_config_path}): {exc}"
+                                                )
+
+                                        if runner_resolved == src:
+                                            launchd_info["runner_out_of_sync"] = False
+                                        elif not src_is_file:
+                                            launchd_info["runner_out_of_sync"] = None
+                                            warnings.append(f"无法找到当前源码脚本进行版本校验 ({src})。")
+                                        else:
+                                            src_hash = _file_sha256(src)
+                                            run_hash = _file_sha256(runner_file)
+                                            if run_hash is None:
+                                                launchd_info["runner_out_of_sync"] = None
+                                                warnings.append(
+                                                    f"无法读取 LaunchAgent 运行脚本进行版本校验 ({runner_file})。"
+                                                )
+                                            elif src_hash is None:
+                                                launchd_info["runner_out_of_sync"] = None
+                                                warnings.append(
+                                                    f"无法读取当前源码脚本进行版本校验 ({src})。"
+                                                )
+                                            elif src_hash != run_hash:
+                                                launchd_info["runner_out_of_sync"] = True
+                                                if expected_staged is not None and runner_resolved == expected_staged:
+                                                    warnings.append(
+                                                        f"后台 staged runner ({runner_file}) 与当前源码版本不一致；"
+                                                        "请重新执行 `schedule --backend launchd --install` 同步最新脚本。"
+                                                    )
+                                                else:
+                                                    warnings.append(
+                                                        f"LaunchAgent 指向的运行脚本 ({runner_file}) 与预期 staged 路径 ({expected_staged or 'unknown'}) "
+                                                        "及当前源码均不一致；请检查 plist 或重新执行 `schedule --backend launchd --install`。"
+                                                    )
+                                            else:
+                                                launchd_info["runner_out_of_sync"] = False
+                                                if (
+                                                    not in_tcc
+                                                    and expected_staged is not None
+                                                    and runner_resolved != expected_staged
+                                                ):
+                                                    warnings.append(
+                                                        f"LaunchAgent 指向的运行脚本 ({runner_file}) 不在预期 staged 路径 ({expected_staged})；"
+                                                        "如非刻意自定义，请重新执行 `schedule --backend launchd --install` 统一管理。"
+                                                    )
+        report["launchd"] = launchd_info
+
+    return report
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    config_path = Path(args.config)
+    plist_arg = getattr(args, "plist", None)
+    plist_path = Path(plist_arg) if plist_arg else None
+    report = collect_doctor_report(config_path, plist_path=plist_path)
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+
+    print(f"=== Quota Warmup 环境体检 (Doctor) v{report['version']} ===")
+    print(f"OS / Python    : {report['os']} / Python {report['python']}")
+    print(f"检测到时区     : {report['timezone']}")
     print()
     print("--- CLI 可执行文件探测 ---")
-    for cli in ("agy", "claude", "codex", "pmset", "launchctl"):
-        p = resolve_binary(cli, env)
-        print(f"  {cli:<10}: {p if p else 'NOT FOUND'}")
+    for cli, path in report["clis"].items():
+        print(f"  {cli:<10}: {path if path else 'NOT FOUND'}")
 
-    if platform.system() == "Darwin":
-        batt = subprocess.run(
-            ["pmset", "-g", "batt"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-        )
-        first_line = (batt.stdout or "").splitlines()[0] if batt.stdout else ""
+    if "launchd" in report:
         print()
-        print(f"电源状态       : {first_line or '未知'}")
-        loaded, detail = get_launchd_status()
-        print(f"LaunchAgent    : {detail} ({DEFAULT_PLIST_PATH})")
-        if DEFAULT_PLIST_PATH.exists():
-            try:
-                plist_obj = plistlib.loads(DEFAULT_PLIST_PATH.read_bytes())
-                prog_args = plist_obj.get("ProgramArguments") or []
-                if len(prog_args) >= 2 and is_macos_tcc_protected_path(Path(prog_args[1])):
-                    print(
-                        "  [!] 警告: LaunchAgent 指向受 macOS TCC 保护的目录 "
-                        f"({prog_args[1]})，后台触发会报 Operation not permitted；"
-                        "请重新执行 `schedule --backend launchd --install` 同步到 ~/.quota-warmup/bin/"
-                    )
-            except Exception:
-                pass
+        print(f"电源状态       : {report.get('power_status') or '未知'}")
+        pmset_status = report.get("pmset_schedule_status")
+        pmset_lines = report.get("pmset_schedule") or []
+        if pmset_status == "unavailable":
+            pmset_display = "无法检测"
+        elif pmset_lines:
+            pmset_display = "; ".join(pmset_lines)
+        else:
+            pmset_display = "无已配置的定时电源事件"
+        print(f"pmset 电源计划 : {pmset_display}")
+        launchd = report["launchd"]
+        print(f"LaunchAgent    : {launchd['detail']} ({launchd['plist_path']})")
+        if launchd.get("runner_path"):
+            print(f"Runner 路径    : {launchd['runner_path']}")
 
-    config_path = Path(args.config).expanduser()
-    print(f"配置文件       : {'存在' if config_path.exists() else '未创建'} ({config_path})")
+    cfg = report["config"]
+    print(f"配置文件       : {'存在' if cfg['exists'] else '未创建'} ({cfg['path']})")
+    if report["warnings"]:
+        print()
+        print("--- 体检告警 ---")
+        for msg in report["warnings"]:
+            print(f"  [!] {msg}")
     return 0
 
 
@@ -1961,6 +2286,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="quota_warmup.py",
         description="AI 5-hour quota pre-warming planner & multi-platform scheduler.",
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {VERSION}",
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -2050,6 +2381,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser("doctor", help="环境与依赖健康体检")
     p_doc.add_argument("--config", default=str(DEFAULT_CONFIG_PATH), help="配置文件路径")
+    p_doc.add_argument("--plist", default=None, help="自定义 LaunchAgent plist 路径")
+    p_doc.add_argument("--json", action="store_true", help="输出 JSON 格式")
     p_doc.set_defaults(func=cmd_doctor)
 
     p_un = sub.add_parser("uninstall", help="卸载 launchd 定时任务（可选 --purge 清理数据）")

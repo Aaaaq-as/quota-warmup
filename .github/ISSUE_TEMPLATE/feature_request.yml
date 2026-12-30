@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest a new provider, scheduling improvement, or Web UI enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: Describe the workflow gap or pain point this feature would solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should the CLI, Skill, or Web UI behave? Note that Quota Warmup stays zero-dependency (Python 3.9+ stdlib only).
+    validations:
+      required: true

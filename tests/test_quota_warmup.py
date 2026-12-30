@@ -3,13 +3,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import plistlib
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "skills" / "quota-warmup" / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
@@ -421,6 +427,412 @@ class TestCodexAndClaudeLocalQuota(unittest.TestCase):
             reset_dt = qw.parse_iso_utc(buckets[0].reset_time_iso or "")
             self.assertIsNotNone(reset_dt)
             self.assertAlmostEqual((reset_dt - now).total_seconds(), 3 * 3600, delta=5)
+
+
+class TestDoctorAndCli(unittest.TestCase):
+    def test_version_flags_match_exact_semver(self) -> None:
+        self.assertRegex(qw.VERSION, r"^\d+\.\d+\.\d+$")
+        outputs = []
+        for flag in ("--version", "-V"):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    qw.main([flag])
+            self.assertEqual(ctx.exception.code, 0)
+            outputs.append(buf.getvalue().strip())
+        self.assertEqual(outputs[0], f"quota_warmup.py {qw.VERSION}")
+        self.assertEqual(outputs[0], outputs[1])
+
+    def test_doctor_linux_clean_home_skips_macos_commands_and_creates_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "empty_home"
+            home.mkdir()
+            cfg = home / ".quota-warmup" / "config.json"
+            with mock.patch.object(qw.platform, "system", return_value="Linux"), mock.patch.object(
+                qw, "resolve_binary", return_value=None
+            ), mock.patch.object(qw.subprocess, "run", side_effect=AssertionError("should not run macOS commands")):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    code = qw.main(["doctor", "--config", str(cfg), "--json"])
+            self.assertEqual(code, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["version"], qw.VERSION)
+            self.assertNotIn("launchd", payload)
+            self.assertNotIn("pmset_schedule", payload)
+            self.assertFalse(payload["config"]["exists"])
+            self.assertEqual(payload["warnings"], [])
+            self.assertTrue(all(v is None for v in payload["clis"].values()))
+            self.assertFalse((home / ".quota-warmup").exists())
+
+    def test_doctor_launchctl_missing_timeout_permission_and_not_loaded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            cfg = home / ".quota-warmup" / "config.json"
+            plist_path = Path(tmp) / "missing.plist"
+
+            # 1) launchctl missing -> valid JSON with unavailable status and warning
+            def _bins_no_launchctl(name: str, env=None):
+                return "/usr/bin/pmset" if name == "pmset" else None
+
+            ok_pmset = subprocess.CompletedProcess(["pmset"], 0, stdout="Now drawing from 'AC Power'\n", stderr="")
+            with mock.patch.object(qw.platform, "system", return_value="Darwin"), mock.patch.object(
+                qw, "resolve_binary", side_effect=_bins_no_launchctl
+            ), mock.patch.object(qw.subprocess, "run", return_value=ok_pmset):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    code = qw.main(["doctor", "--config", str(cfg), "--plist", str(plist_path), "--json"])
+            self.assertEqual(code, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["launchd"]["status"], "unavailable")
+            self.assertIsNone(payload["launchd"]["loaded"])
+            self.assertTrue(any("launchctl" in w for w in payload["warnings"]))
+
+            # 2) launchctl timeout -> unavailable + warning
+            def _run_timeout(cmd, **kwargs):
+                if "launchctl" in cmd[0]:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=5)
+                return ok_pmset
+
+            with mock.patch.object(qw, "resolve_binary", side_effect=lambda name, env=None: f"/usr/bin/{name}"), mock.patch.object(
+                qw.subprocess, "run", side_effect=_run_timeout
+            ):
+                rep_to = qw.collect_doctor_report(cfg, plist_path=plist_path, home_dir=home, system_name="Darwin")
+            self.assertEqual(rep_to["launchd"]["status"], "unavailable")
+            self.assertIsNone(rep_to["launchd"]["loaded"])
+            self.assertTrue(any("超时" in w for w in rep_to["warnings"]))
+
+            # 3) launchctl PermissionError -> unavailable + warning
+            def _run_perm(cmd, **kwargs):
+                if "launchctl" in cmd[0]:
+                    raise PermissionError("Operation not permitted")
+                return ok_pmset
+
+            with mock.patch.object(qw, "resolve_binary", side_effect=lambda name, env=None: f"/usr/bin/{name}"), mock.patch.object(
+                qw.subprocess, "run", side_effect=_run_perm
+            ):
+                rep_perm = qw.collect_doctor_report(cfg, plist_path=plist_path, home_dir=home, system_name="Darwin")
+            self.assertEqual(rep_perm["launchd"]["status"], "unavailable")
+            self.assertIsNone(rep_perm["launchd"]["loaded"])
+            self.assertTrue(any("Operation not permitted" in w for w in rep_perm["warnings"]))
+
+            # 4) launchctl exit 113 ("Could not find service") -> not_loaded, no warning
+            def _run_not_loaded(cmd, **kwargs):
+                if "launchctl" in cmd[0]:
+                    return subprocess.CompletedProcess(cmd, 113, stdout="", stderr="Could not find service")
+                return ok_pmset
+
+            with mock.patch.object(qw, "resolve_binary", side_effect=lambda name, env=None: f"/usr/bin/{name}"), mock.patch.object(
+                qw.subprocess, "run", side_effect=_run_not_loaded
+            ):
+                rep_nl = qw.collect_doctor_report(cfg, plist_path=plist_path, home_dir=home, system_name="Darwin")
+            self.assertEqual(rep_nl["launchd"]["status"], "not_loaded")
+            self.assertFalse(rep_nl["launchd"]["loaded"])
+            self.assertEqual(rep_nl["warnings"], [])
+
+    def test_doctor_pmset_ok_empty_nonzero_and_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            cfg = home / ".quota-warmup" / "config.json"
+            plist_path = Path(tmp) / "missing.plist"
+            bins = lambda name, env=None: f"/usr/bin/{name}" if name in ("pmset", "launchctl") else None
+
+            # 1) Multi-line pmset output -> ok
+            def _run_ok(cmd, **kwargs):
+                if cmd[-1] == "batt":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Now drawing from 'AC Power'\n", stderr="")
+                if cmd[-1] == "sched":
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout="Repeating power events:\n  wake at 7:00AM every day\n",
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+            with mock.patch.object(qw, "resolve_binary", side_effect=bins), mock.patch.object(
+                qw.subprocess, "run", side_effect=_run_ok
+            ):
+                rep_ok = qw.collect_doctor_report(cfg, plist_path=plist_path, home_dir=home, system_name="Darwin")
+            self.assertEqual(rep_ok["pmset_schedule_status"], "ok")
+            self.assertEqual(len(rep_ok["pmset_schedule"]), 2)
+            self.assertEqual(rep_ok["warnings"], [])
+
+            # 2) Empty pmset sched output -> empty, no warning
+            def _run_empty(cmd, **kwargs):
+                if cmd[-1] == "batt":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Now drawing from 'Battery Power'\n", stderr="")
+                if cmd[-1] == "sched":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="\n  \n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+            with mock.patch.object(qw, "resolve_binary", side_effect=bins), mock.patch.object(
+                qw.subprocess, "run", side_effect=_run_empty
+            ):
+                rep_empty = qw.collect_doctor_report(cfg, plist_path=plist_path, home_dir=home, system_name="Darwin")
+            self.assertEqual(rep_empty["pmset_schedule_status"], "empty")
+            self.assertEqual(rep_empty["pmset_schedule"], [])
+            self.assertEqual(rep_empty["warnings"], [])
+
+            # 3) Non-zero exit code -> unavailable + warning (not misreported as empty)
+            def _run_fail(cmd, **kwargs):
+                if cmd[-1] == "batt":
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="pmset batt error")
+                if cmd[-1] == "sched":
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="pmset sched denied")
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+            with mock.patch.object(qw, "resolve_binary", side_effect=bins), mock.patch.object(
+                qw.subprocess, "run", side_effect=_run_fail
+            ):
+                rep_fail = qw.collect_doctor_report(cfg, plist_path=plist_path, home_dir=home, system_name="Darwin")
+            self.assertEqual(rep_fail["power_status"], "unavailable")
+            self.assertEqual(rep_fail["pmset_schedule_status"], "unavailable")
+            self.assertTrue(any("pmset -g batt" in w for w in rep_fail["warnings"]))
+            self.assertTrue(any("pmset -g sched" in w for w in rep_fail["warnings"]))
+
+            # 4) Timeout -> unavailable + warning
+            def _run_to(cmd, **kwargs):
+                if cmd[-1] == "sched":
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=5)
+                if cmd[-1] == "batt":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Now drawing from 'AC Power'\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+            with mock.patch.object(qw, "resolve_binary", side_effect=bins), mock.patch.object(
+                qw.subprocess, "run", side_effect=_run_to
+            ):
+                rep_to = qw.collect_doctor_report(cfg, plist_path=plist_path, home_dir=home, system_name="Darwin")
+            self.assertEqual(rep_to["pmset_schedule_status"], "unavailable")
+            self.assertTrue(any("pmset -g sched" in w and "超时" in w for w in rep_to["warnings"]))
+
+    def test_doctor_detects_macos_tcc_and_staged_runner_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            docs_script = home / "Documents" / "repo" / "quota_warmup.py"
+            docs_script.parent.mkdir(parents=True)
+            docs_script.write_text("# v2 source\n", encoding="utf-8")
+
+            staged_script = home / ".quota-warmup" / "bin" / "quota_warmup.py"
+            staged_script.parent.mkdir(parents=True)
+            staged_script.write_text("# v1 stale\n", encoding="utf-8")
+
+            plist_path = Path(tmp) / "dev.quota-warmup.agent.plist"
+            cfg = home / ".quota-warmup" / "config.json"
+
+            def _ok_subproc(cmd, **kwargs):
+                if cmd[-1] == "batt":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Now drawing from 'AC Power'\n", stderr="")
+                if cmd[-1] == "sched":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="loaded", stderr="")
+
+            bins = lambda name, env=None: f"/usr/bin/{name}"
+
+            # 1) LaunchAgent pointing into ~/Documents triggers TCC warning
+            plist_path.write_bytes(plistlib.dumps({"ProgramArguments": ["/usr/bin/python3", str(docs_script), "run"]}))
+            with mock.patch.object(qw, "resolve_binary", side_effect=bins), mock.patch.object(
+                qw.subprocess, "run", side_effect=_ok_subproc
+            ):
+                report_tcc = qw.collect_doctor_report(
+                    cfg,
+                    plist_path=plist_path,
+                    source_script=docs_script,
+                    home_dir=home,
+                    system_name="Darwin",
+                )
+            self.assertTrue(report_tcc["launchd"]["runner_in_tcc_dir"])
+            self.assertFalse(report_tcc["launchd"]["runner_out_of_sync"])
+            self.assertTrue(any("TCC" in w for w in report_tcc["warnings"]))
+
+            # 2) Staged runner out of sync with source triggers drift warning
+            plist_path.write_bytes(plistlib.dumps({"ProgramArguments": ["/usr/bin/python3", str(staged_script), "run"]}))
+            with mock.patch.object(qw, "resolve_binary", side_effect=bins), mock.patch.object(
+                qw.subprocess, "run", side_effect=_ok_subproc
+            ):
+                report_drift = qw.collect_doctor_report(
+                    cfg,
+                    plist_path=plist_path,
+                    source_script=docs_script,
+                    home_dir=home,
+                    system_name="Darwin",
+                )
+            self.assertFalse(report_drift["launchd"]["runner_in_tcc_dir"])
+            self.assertTrue(report_drift["launchd"]["runner_out_of_sync"])
+            self.assertTrue(any("staged runner" in w for w in report_drift["warnings"]))
+
+            # 3) Synced staged runner clears warnings
+            staged_script.write_text("# v2 source\n", encoding="utf-8")
+            with mock.patch.object(qw, "resolve_binary", side_effect=bins), mock.patch.object(
+                qw.subprocess, "run", side_effect=_ok_subproc
+            ):
+                report_clean = qw.collect_doctor_report(
+                    cfg,
+                    plist_path=plist_path,
+                    source_script=docs_script,
+                    home_dir=home,
+                    system_name="Darwin",
+                )
+            self.assertFalse(report_clean["launchd"]["runner_in_tcc_dir"])
+            self.assertFalse(report_clean["launchd"]["runner_out_of_sync"])
+            self.assertEqual(report_clean["warnings"], [])
+
+    def test_doctor_handles_bad_runner_and_corrupt_plist_edges(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            src_script = home / "repo" / "quota_warmup.py"
+            src_script.parent.mkdir(parents=True)
+            src_script.write_text("# v2\n", encoding="utf-8")
+            cfg = home / ".quota-warmup" / "config.json"
+            plist_path = Path(tmp) / "dev.quota-warmup.agent.plist"
+
+            def _ok_subproc(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            bins = lambda name, env=None: f"/usr/bin/{name}"
+
+            with mock.patch.object(qw, "resolve_binary", side_effect=bins), mock.patch.object(
+                qw.subprocess, "run", side_effect=_ok_subproc
+            ):
+                # 1) Missing runner file
+                missing_runner = home / ".quota-warmup" / "bin" / "missing.py"
+                plist_path.write_bytes(plistlib.dumps({"ProgramArguments": ["/usr/bin/python3", str(missing_runner)]}))
+                rep_missing = qw.collect_doctor_report(
+                    cfg, plist_path=plist_path, source_script=src_script, home_dir=home, system_name="Darwin"
+                )
+                self.assertFalse(rep_missing["launchd"]["runner_exists"])
+                self.assertIsNone(rep_missing["launchd"]["runner_out_of_sync"])
+                self.assertTrue(any("不存在" in w for w in rep_missing["warnings"]))
+
+                # 2) Runner path is a directory
+                dir_runner = home / ".quota-warmup" / "bin" / "as_dir"
+                dir_runner.mkdir(parents=True)
+                plist_path.write_bytes(plistlib.dumps({"ProgramArguments": ["/usr/bin/python3", str(dir_runner)]}))
+                rep_dir = qw.collect_doctor_report(
+                    cfg, plist_path=plist_path, source_script=src_script, home_dir=home, system_name="Darwin"
+                )
+                self.assertFalse(rep_dir["launchd"]["runner_exists"])
+                self.assertIsNone(rep_dir["launchd"]["runner_out_of_sync"])
+                self.assertTrue(any("不是普通文件" in w for w in rep_dir["warnings"]))
+
+                # 3) Runner unreadable during hash check
+                unreadable = home / ".quota-warmup" / "bin" / "unreadable.py"
+                unreadable.write_text("# v1\n", encoding="utf-8")
+                plist_path.write_bytes(plistlib.dumps({"ProgramArguments": ["/usr/bin/python3", str(unreadable)]}))
+                with mock.patch.object(qw, "_file_sha256", side_effect=lambda p: None if p == unreadable else "abc"):
+                    rep_unread = qw.collect_doctor_report(
+                        cfg, plist_path=plist_path, source_script=src_script, home_dir=home, system_name="Darwin"
+                    )
+                self.assertIsNone(rep_unread["launchd"]["runner_out_of_sync"])
+                self.assertTrue(any("无法读取 LaunchAgent 运行脚本" in w for w in rep_unread["warnings"]))
+
+                # 4) Corrupted plist bytes
+                plist_path.write_bytes(b"not a valid plist")
+                rep_corrupt = qw.collect_doctor_report(
+                    cfg, plist_path=plist_path, source_script=src_script, home_dir=home, system_name="Darwin"
+                )
+                self.assertTrue(any("无法解析 LaunchAgent plist" in w for w in rep_corrupt["warnings"]))
+
+                # 5) Invalid ProgramArguments type / too short / non-string element
+                plist_path.write_bytes(plistlib.dumps({"ProgramArguments": ["/usr/bin/python3"]}))
+                rep_bad_args = qw.collect_doctor_report(
+                    cfg, plist_path=plist_path, source_script=src_script, home_dir=home, system_name="Darwin"
+                )
+                self.assertTrue(any("ProgramArguments" in w for w in rep_bad_args["warnings"]))
+
+                plist_path.write_bytes(plistlib.dumps({"ProgramArguments": [123, str(src_script)]}))
+                rep_non_str_arg0 = qw.collect_doctor_report(
+                    cfg, plist_path=plist_path, source_script=src_script, home_dir=home, system_name="Darwin"
+                )
+                self.assertTrue(any("ProgramArguments" in w for w in rep_non_str_arg0["warnings"]))
+
+                # 6) Invalid ~user and overlong runner paths keep doctor --json valid (no crash)
+                plist_path.write_bytes(
+                    plistlib.dumps({"ProgramArguments": ["/usr/bin/python3", "~qw_invalid_user_35213/runner.py"]})
+                )
+                rep_bad_user = qw.collect_doctor_report(
+                    cfg, plist_path=plist_path, source_script=src_script, home_dir=home, system_name="Darwin"
+                )
+                self.assertIsNone(rep_bad_user["launchd"]["runner_exists"])
+                self.assertIsNone(rep_bad_user["launchd"]["runner_out_of_sync"])
+                self.assertTrue(any("无法检查 LaunchAgent 运行脚本路径" in w for w in rep_bad_user["warnings"]))
+
+                overlong_runner = "/" + ("a" * 5000) + "/runner.py"
+                plist_path.write_bytes(plistlib.dumps({"ProgramArguments": ["/usr/bin/python3", overlong_runner]}))
+                rep_long = qw.collect_doctor_report(
+                    cfg, plist_path=plist_path, source_script=src_script, home_dir=home, system_name="Darwin"
+                )
+                self.assertIsNone(rep_long["launchd"]["runner_exists"])
+                self.assertTrue(any("无法检查 LaunchAgent 运行脚本路径" in w for w in rep_long["warnings"]))
+
+                # 7) External same-content copy outside expected staged path warns
+                ext_copy = Path(tmp) / "external_copy.py"
+                ext_copy.write_text("# v2\n", encoding="utf-8")
+                plist_path.write_bytes(plistlib.dumps({"ProgramArguments": ["/usr/bin/python3", str(ext_copy)]}))
+                rep_ext = qw.collect_doctor_report(
+                    cfg, plist_path=plist_path, source_script=src_script, home_dir=home, system_name="Darwin"
+                )
+                self.assertFalse(rep_ext["launchd"]["runner_out_of_sync"])
+                self.assertTrue(any("不在预期 staged 路径" in w for w in rep_ext["warnings"]))
+
+                # 7b) Staged path derivation error warns instead of silently passing
+                with mock.patch.object(qw, "get_launchd_runner_path", side_effect=PermissionError("denied")):
+                    rep_staged_err = qw.collect_doctor_report(
+                        cfg, plist_path=plist_path, source_script=src_script, home_dir=home, system_name="Darwin"
+                    )
+                self.assertTrue(any("无法推导预期 staged runner 路径" in w for w in rep_staged_err["warnings"]))
+
+                # 8) PermissionError on plist stat() still returns structured report
+                orig_exists = Path.exists
+
+                def _exists_deny_plist(self_path: Path) -> bool:
+                    if self_path == plist_path:
+                        raise PermissionError("stat denied")
+                    return orig_exists(self_path)
+
+                with mock.patch.object(Path, "exists", autospec=True, side_effect=_exists_deny_plist):
+                    rep_stat_err = qw.collect_doctor_report(
+                        cfg, plist_path=plist_path, source_script=src_script, home_dir=home, system_name="Darwin"
+                    )
+                self.assertIsNone(rep_stat_err["launchd"]["plist_exists"])
+                self.assertTrue(any("无法检查 LaunchAgent plist 路径" in w for w in rep_stat_err["warnings"]))
+
+    def test_doctor_cli_custom_plist_and_text_json_warning_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            cfg = home / "custom-config.json"
+            plist_path = home / "custom.plist"
+            plist_path.write_bytes(b"corrupt")
+
+            def _subproc(cmd, **kwargs):
+                if cmd[-1] == "batt":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Now drawing from 'AC Power'\n", stderr="")
+                if cmd[-1] == "sched":
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="denied")
+                return subprocess.CompletedProcess(cmd, 113, stdout="", stderr="Could not find service")
+
+            with mock.patch.object(qw.platform, "system", return_value="Darwin"), mock.patch.object(
+                qw, "resolve_binary", side_effect=lambda name, env=None: f"/usr/bin/{name}"
+            ), mock.patch.object(qw.subprocess, "run", side_effect=_subproc):
+                buf_json = io.StringIO()
+                with contextlib.redirect_stdout(buf_json):
+                    rc_json = qw.main(["doctor", "--config", str(cfg), "--plist", str(plist_path), "--json"])
+                buf_text = io.StringIO()
+                with contextlib.redirect_stdout(buf_text):
+                    rc_text = qw.main(["doctor", "--config", str(cfg), "--plist", str(plist_path)])
+
+            self.assertEqual(rc_json, 0)
+            self.assertEqual(rc_text, 0)
+            payload = json.loads(buf_json.getvalue())
+            text_out = buf_text.getvalue()
+            self.assertEqual(payload["launchd"]["plist_path"], str(plist_path))
+            self.assertIn("pmset 电源计划 : 无法检测", text_out)
+            self.assertGreaterEqual(len(payload["warnings"]), 2)
+            for warning in payload["warnings"]:
+                self.assertIn(warning, text_out)
 
 
 if __name__ == "__main__":

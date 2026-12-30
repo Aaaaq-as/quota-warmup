@@ -1,5 +1,11 @@
 # Quota Warmup — 5-Hour AI Quota Pre-Warmer Skill
 
+[![CI](https://github.com/Aaaaq-as/quota-warmup/actions/workflows/ci.yml/badge.svg)](https://github.com/Aaaaq-as/quota-warmup/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Aaaaq-as/quota-warmup)](https://github.com/Aaaaq-as/quota-warmup/releases)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/)
+[![Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](./CONTRIBUTING.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](./LICENSE)
+
 > Send one minimal-token `"OK"` ping before you wake up to start the 5-hour quota clock early. When you start working at 11:00 and finish Round 1 at 12:00, Round 2 unlocks right on time — turning a 4-hour idle wait into **seamless back-to-back full windows**.
 
 Supports **Antigravity (Gemini CLI / Desktop)**, **Claude Code**, **OpenAI Codex CLI**, and custom CLIs. Built on the open Agent Skills specification with **zero third-party dependencies** (Python 3.9+ stdlib only) and a **zero-build bilingual local Web UI** (English default, top-left `EN / 中文` toggle).
@@ -91,8 +97,10 @@ Highlights:
 ```bash
 SCRIPT="skills/quota-warmup/scripts/quota_warmup.py"
 
-# 1. Inspect local CLIs, timezone, power state, and scheduler status
+# 1. Inspect local CLIs, timezone, power state, pmset wake schedule, and launchd/TCC status
 python3 "$SCRIPT" doctor
+python3 "$SCRIPT" doctor --json
+python3 "$SCRIPT" --version
 
 # 2. Preview schedule math (no disk write, zero tokens)
 python3 "$SCRIPT" plan --work-start 11:00 --buffer-minutes 60 --days daily

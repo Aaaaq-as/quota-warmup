@@ -11,6 +11,7 @@ import threading
 import unittest
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "skills" / "quota-warmup" / "scripts"
@@ -203,14 +204,20 @@ class TestWebServerAndContract(unittest.TestCase):
         self.assertEqual(saved["providers"]["custom"]["command"], ["/usr/bin/true"])
         self.assertFalse(saved["providers"]["custom"]["enabled"])
         self.assertEqual(saved["schedule"]["trigger_time"], "07:02")
-
-        # Dry-run API works with zero token spend
-        code, text, _ = self._req(
-            "POST",
-            "/api/run",
-            body={"dry_run": True, "skip_precheck": True},
-            headers=hdrs,
+        self.assertEqual(
+            Path(saved["runtime"]["sandbox_dir"]).resolve(),
+            (self.cfg_path.parent / "sandbox").resolve(),
         )
+
+        # Dry-run API works with zero token spend without requiring host-installed CLIs
+        fake_bins = {"agy": "/fake/bin/agy", "claude": "/fake/bin/claude"}
+        with mock.patch.object(qw, "resolve_binary", side_effect=lambda name, env=None: fake_bins.get(name)):
+            code, text, _ = self._req(
+                "POST",
+                "/api/run",
+                body={"dry_run": True, "skip_precheck": True},
+                headers=hdrs,
+            )
         self.assertEqual(code, 200)
         run_data = json.loads(text)
         self.assertTrue(run_data["dry_run"])
@@ -225,6 +232,12 @@ class TestWebServerAndContract(unittest.TestCase):
         expected_runner = str((self.cfg_path.resolve().parent / "bin" / "quota_warmup.py"))
         self.assertEqual(sched_preview["runner_path"], expected_runner)
         self.assertIn(expected_runner, sched_preview["content"])
+        self.assertIn(str(self.hist_path.resolve()), sched_preview["content"])
+
+        code, text, _ = self._req("GET", "/api/schedule?backend=cron")
+        self.assertEqual(code, 200)
+        cron_preview = json.loads(text)
+        self.assertIn(f'--history "{self.hist_path.resolve()}"', cron_preview["content"])
 
         code, text, _ = self._req(
             "POST",
@@ -278,6 +291,67 @@ class TestWebServerAndContract(unittest.TestCase):
         second = json.loads(text2)
         self.assertEqual(second["plan"]["trigger_time"], "07:02")
         self.assertEqual(second["plan"]["refresh_target"], "12:02")
+
+    def test_dry_run_reports_missing_cli_as_failed(self) -> None:
+        token, _ = self._bootstrap_token()
+        hdrs = {"X-QW-Token": token}
+        payload = {
+            "mode": "buffer",
+            "work_start": "11:00",
+            "buffer_minutes": 60,
+            "days": [1, 2, 3, 4, 5],
+            "timezone": "Asia/Shanghai",
+            "providers": {
+                "agy-gemini": {"enabled": True, "model": "gemini-4-carbon-low", "effort": "low"},
+                "agy-3p": {"enabled": False, "model": None, "effort": "low"},
+                "claude": {"enabled": True, "model": "haiku", "effort": "low"},
+                "codex": {"enabled": False, "model": None, "effort": "low"},
+            },
+        }
+        code, _, _ = self._req("POST", "/api/config", body=payload, headers=hdrs)
+        self.assertEqual(code, 200)
+        with mock.patch.object(qw, "resolve_binary", return_value=None):
+            code, text, _ = self._req(
+                "POST",
+                "/api/run",
+                body={"dry_run": True, "skip_precheck": True},
+                headers=hdrs,
+            )
+        self.assertEqual(code, 200)
+        run_data = json.loads(text)
+        self.assertEqual(len(run_data["results"]), 2)
+        self.assertTrue(all(r["status"] == "failed" for r in run_data["results"]))
+
+    def test_unsaved_default_config_run_isolates_sandbox_and_history(self) -> None:
+        token, boot = self._bootstrap_token()
+        hdrs = {"X-QW-Token": token}
+        expected_sandbox = (self.cfg_path.parent / "sandbox").resolve()
+        self.assertEqual(Path(boot["config"]["runtime"]["sandbox_dir"]).resolve(), expected_sandbox)
+
+        captured_sandboxes = []
+        captured_histories = []
+
+        def _fake_run(provider, provider_cfg, *, sandbox_dir, history_path, **kwargs):
+            captured_sandboxes.append(Path(sandbox_dir).resolve())
+            captured_histories.append(Path(history_path).resolve())
+            return {
+                "provider": provider,
+                "status": "dry_run",
+                "reason": "mocked",
+                "command": ["/fake/bin/cli"],
+            }
+
+        with mock.patch.object(qw, "run_provider_warmup", side_effect=_fake_run):
+            code, text, _ = self._req(
+                "POST",
+                "/api/run",
+                body={"dry_run": True, "skip_precheck": True},
+                headers=hdrs,
+            )
+        self.assertEqual(code, 200)
+        self.assertTrue(captured_sandboxes)
+        self.assertTrue(all(s == expected_sandbox for s in captured_sandboxes))
+        self.assertTrue(all(h == self.hist_path.resolve() for h in captured_histories))
 
     def test_html_dom_contract_integrity(self) -> None:
         """Guard test: ensures index.html preserves all data-qw-* hooks required by app.js."""
